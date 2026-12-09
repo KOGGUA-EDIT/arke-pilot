@@ -121,3 +121,8 @@
 ## 第十三轮反馈（已落地）
 1. **右键二级菜单间隙不断触**：为主菜单与二级菜单之间增加无缝悬停桥接热区（`pilot-context-submenu-wrap`，重叠主菜单边缘 `4px` 并覆盖 `6px` 视觉间隙），并添加 `220ms` 离开宽限期（`submenu_close_at`），正常移入二级菜单不再消失
 2. **接管系统文件管理器与 Win+E**：复用 `arke_core::folder_handler` 与 `arke_platform::windows::registry::UserRegistry`，在设置页新增「接管系统文件管理器」「同时接管 Win+E」「一键还原 Windows 资源管理器」开关，支持 `--restore-explorer`、`--home`、虚拟文件夹回落 `explorer.exe` 及卸载自动还原
+
+## 第十四轮反馈（已落地）
+1. **文件跨软件双向拖放（Windows OLE 拖出 + 外部拖入 + 窗格间拖拽）**：
+   - 接入 `arke_platform::windows::fileops::drag_out`（OLE `DoDragDrop`），在 `render_file_drag_out_watch` 监听鼠标拖出窗口或 Alt+Tab 切窗时自动移交系统拖放循环，支持拖向浏览器、聊天软件、编辑器、桌面及资源管理器等第三方软件
+   - 在详情/文件树/列表行、图标网格与窗格容器中接入 `DragFilesPayload`（多选批量拖拽、拖入子文件夹、按住 `Ctrl` 复制）与 `gpui::ExternalPaths`（从外部拖入文件复制/按住 `Shift` 移动），并接入 `Ctrl+Z` 撤回栈

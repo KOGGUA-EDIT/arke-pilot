@@ -15,7 +15,8 @@ use gpui::{
 };
 
 use super::{
-    ColKind, ColResizeDrag, ContextMenuTarget, DragTabPayload, HoverTip, PilotShell, SettingsTab,
+    ColKind, ColResizeDrag, ContextMenuTarget, DragFilesGhost, DragFilesPayload, DragTabPayload,
+    HoverTip, PendingFileDragOut, PilotShell, SettingsTab,
 };
 use crate::layout::{DockZone, PaneId, SplitAxis};
 use crate::motion::{AnimTrack, CurveKind};
@@ -61,6 +62,13 @@ impl PilotShell {
             TabLocation::ThisPc => false,
         };
 
+        let drop_folder_ext = match &tab.location {
+            TabLocation::Folder(p) => Some(p.clone()),
+            TabLocation::ThisPc => None,
+        };
+        let drop_folder_int = drop_folder_ext.clone();
+        let drop_border = self.scheme.primary;
+
         let mut root = div()
             .id(("pane-box", pane_id.0))
             .relative()
@@ -76,6 +84,32 @@ impl PilotShell {
             .flex()
             .flex_col()
             .bg(self.scheme.surface)
+            .when_some(drop_folder_ext, |d, dest| {
+                d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                    s.border_2().border_color(drop_border)
+                })
+                .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.drop_files_into_dir(
+                        paths.paths().to_vec(),
+                        dest.clone(),
+                        window.modifiers().shift,
+                        cx,
+                    );
+                }))
+            })
+            .when_some(drop_folder_int, |d, dest| {
+                d.drag_over::<DragFilesPayload>(move |s, _, _, _| {
+                    s.border_2().border_color(drop_border)
+                })
+                .on_drop(cx.listener(move |this, payload: &DragFilesPayload, window, cx| {
+                    this.drop_files_into_dir(
+                        payload.paths.clone(),
+                        dest.clone(),
+                        !window.modifiers().control,
+                        cx,
+                    );
+                }))
+            })
             .on_drag_move::<DragTabPayload>(cx.listener(
                 move |this, ev: &gpui::DragMoveEvent<DragTabPayload>, _, cx| {
                     if ev.bounds.contains(&ev.event.position) {
@@ -1147,6 +1181,17 @@ impl PilotShell {
             let path_for_ctx = target_path.clone();
             let name_for_ctx = display_name.clone();
             let is_dir = entry.is_dir_like();
+            let drag_paths: Vec<std::path::PathBuf> = if is_selected && tab.selected.len() > 1 {
+                tab.selected
+                    .iter()
+                    .map(|rel| root_path.join(rel.as_ref()))
+                    .collect()
+            } else {
+                vec![target_path.clone()]
+            };
+            let drag_label: gpui::SharedString = display_name.clone().into();
+            let drop_dir_int = is_dir.then(|| target_path.clone());
+            let drop_dir_ext = is_dir.then(|| target_path.clone());
 
             let indent_px = tree_info.map_or(0.0, |tr| f32::from(tr.depth) * 20.0);
             let is_anim_child = expanded_prefix
@@ -1177,6 +1222,49 @@ impl PilotShell {
             row = row
                 .cursor(CursorStyle::PointingHand)
                 .when(is_anim_child, |d| d.top(px(-6.0 * (1.0 - tree_p))))
+                .on_drag(
+                    DragFilesPayload {
+                        paths: drag_paths,
+                        label: drag_label,
+                    },
+                    move |payload, _, _, cx| {
+                        cx.set_global(PendingFileDragOut {
+                            paths: payload.paths.clone(),
+                        });
+                        cx.new(|_| DragFilesGhost {
+                            label: payload.label.clone(),
+                            count: payload.paths.len(),
+                            scheme,
+                            round_corners: round,
+                        })
+                    },
+                )
+                .when_some(drop_dir_int, |d, dest| {
+                    d.drag_over::<DragFilesPayload>(move |s, _, _, _| {
+                        s.border_1().border_color(scheme.primary)
+                    })
+                    .on_drop(cx.listener(move |this, payload: &DragFilesPayload, window, cx| {
+                        this.drop_files_into_dir(
+                            payload.paths.clone(),
+                            dest.clone(),
+                            !window.modifiers().control,
+                            cx,
+                        );
+                    }))
+                })
+                .when_some(drop_dir_ext, |d, dest| {
+                    d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                        s.border_1().border_color(scheme.primary)
+                    })
+                    .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+                        this.drop_files_into_dir(
+                            paths.paths().to_vec(),
+                            dest.clone(),
+                            window.modifiers().shift,
+                            cx,
+                        );
+                    }))
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                     this.active_pane = pane_id;
@@ -1521,6 +1609,15 @@ impl PilotShell {
                         .map_or_else(|| entry.name.to_string(), |(s, _)| s.to_owned())
                 };
                 let name_ctx = name.clone();
+                let drag_paths: Vec<std::path::PathBuf> = if is_sel && tab.selected.len() > 1 {
+                    tab.selected
+                        .iter()
+                        .map(|rel| root_path.join(rel.as_ref()))
+                        .collect()
+                } else {
+                    vec![target_path.clone()]
+                };
+                let drag_label: gpui::SharedString = name.clone().into();
 
                 let mut tile = div()
                     .id(("grid-tile", (pane_id.0 << 20) | idx as u64))
@@ -1537,6 +1634,23 @@ impl PilotShell {
                         .hover(move |s| s.bg(hov_bg).border_color(scheme.primary));
                 }
                 tile.cursor(CursorStyle::PointingHand)
+                    .on_drag(
+                        DragFilesPayload {
+                            paths: drag_paths,
+                            label: drag_label,
+                        },
+                        move |payload, _, _, cx| {
+                            cx.set_global(PendingFileDragOut {
+                                paths: payload.paths.clone(),
+                            });
+                            cx.new(|_| DragFilesGhost {
+                                label: payload.label.clone(),
+                                count: payload.paths.len(),
+                                scheme,
+                                round_corners: round,
+                            })
+                        },
+                    )
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                         this.active_pane = pane_id;

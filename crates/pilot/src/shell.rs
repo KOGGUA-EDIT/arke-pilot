@@ -86,6 +86,88 @@ impl Render for DragTabGhost {
     }
 }
 
+/// Payload carried when dragging one or more files/folders.
+#[derive(Clone, Debug)]
+pub struct DragFilesPayload {
+    /// Full local paths being dragged.
+    pub paths: Vec<PathBuf>,
+    /// Display label for the first item.
+    pub label: SharedString,
+}
+
+/// Global marker storing the active file drag paths for OS OLE drag-out handoff.
+#[derive(Clone, Debug)]
+pub struct PendingFileDragOut {
+    /// Full local paths being dragged.
+    pub paths: Vec<PathBuf>,
+}
+
+impl gpui::Global for PendingFileDragOut {}
+
+/// Global marker while the OS OLE drag loop owns the pointer outside the window.
+pub struct DraggingFilesOutside;
+
+impl gpui::Global for DraggingFilesOutside {}
+
+/// Ghost preview rendered under the cursor while dragging files inside `arke-pilot`.
+pub struct DragFilesGhost {
+    /// Label of the primary dragged file/folder.
+    pub label: SharedString,
+    /// Total count of dragged items.
+    pub count: usize,
+    /// Active theme scheme.
+    pub scheme: M3Scheme,
+    /// Rounded corner preference.
+    pub round_corners: bool,
+}
+
+impl Render for DragFilesGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if cx.has_global::<DraggingFilesOutside>() {
+            return div().into_any_element();
+        }
+        div()
+            .px(px(12.0))
+            .py(px(7.0))
+            .rounded(r(12.0, self.round_corners))
+            .bg(self.scheme.surface_container_high)
+            .border_1()
+            .border_color(self.scheme.primary)
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                svg()
+                    .path(Icon::Folder.path())
+                    .size(px(15.0))
+                    .text_color(self.scheme.primary),
+            )
+            .child(
+                div()
+                    .max_w(px(220.0))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_size(px(12.5))
+                    .text_color(self.scheme.on_surface)
+                    .child(self.label.clone()),
+            )
+            .when(self.count > 1, |d| {
+                d.child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(r(999.0, self.round_corners))
+                        .bg(self.scheme.primary)
+                        .text_size(px(11.0))
+                        .text_color(self.scheme.on_primary)
+                        .child(format!("+{}", self.count - 1)),
+                )
+            })
+            .into_any_element()
+    }
+}
+
 /// Active tab inside the Settings modal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -3023,11 +3105,179 @@ impl Render for PilotShell {
             root = root.child(self.render_settings_modal(tab, cx));
         }
 
-        root
+        root.children(self.render_file_drag_out_watch(cx))
     }
 }
 
+fn hand_file_drag_to_os(
+    shell_weak: gpui::WeakEntity<PilotShell>,
+    window: &mut Window,
+    cx: &mut App,
+    after_lost_press: bool,
+) {
+    if !cx.has_global::<PendingFileDragOut>() {
+        return;
+    }
+    let pending = cx.remove_global::<PendingFileDragOut>();
+    cx.set_global(DraggingFilesOutside);
+    window.refresh();
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let res = sys::drag_files_out(&pending.paths, after_lost_press);
+        if let Err(err) = &res {
+            log::warn!("drag_files_out failed: {err}");
+        }
+        let _ = cx.update_window(handle, |_, window, cx| {
+            if cx.has_global::<DraggingFilesOutside>() {
+                cx.remove_global::<DraggingFilesOutside>();
+            }
+            cx.stop_active_drag(window);
+            window.refresh();
+            let _ = shell_weak.update(cx, |shell, cx| {
+                let refresh_targets: Vec<(PaneId, TabLocation)> = shell
+                    .panes
+                    .iter()
+                    .filter_map(|(&pid, p)| {
+                        p.active().and_then(|t| match &t.location {
+                            TabLocation::Folder(_) => Some((pid, t.location.clone())),
+                            TabLocation::ThisPc => None,
+                        })
+                    })
+                    .collect();
+                for (pid, loc) in refresh_targets {
+                    shell.navigate_pane(pid, loc, NavKind::Refresh, cx);
+                }
+            });
+        });
+    })
+    .detach();
+}
+
 impl PilotShell {
+    fn render_file_drag_out_watch(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !cx.has_active_drag() {
+            if cx.has_global::<PendingFileDragOut>() {
+                cx.remove_global::<PendingFileDragOut>();
+            }
+            if cx.has_global::<DraggingFilesOutside>() {
+                cx.remove_global::<DraggingFilesOutside>();
+            }
+            return None;
+        }
+        if !cx.has_global::<PendingFileDragOut>() {
+            return None;
+        }
+        let weak_move = cx.entity().downgrade();
+        let weak_up = cx.entity().downgrade();
+        Some(
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, (), window, _| {
+                    let weak_move = weak_move.clone();
+                    let weak_up = weak_up.clone();
+                    window.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble
+                            || e.pressed_button != Some(MouseButton::Left)
+                        {
+                            return;
+                        }
+                        let size = window.viewport_size();
+                        let inside = e.position.x >= px(0.0)
+                            && e.position.y >= px(0.0)
+                            && e.position.x < size.width
+                            && e.position.y < size.height;
+                        if !inside {
+                            hand_file_drag_to_os(weak_move.clone(), window, cx, false);
+                        }
+                    });
+                    window.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, window, cx| {
+                        let lost = e.click_count == 0 && e.position.x < px(-50_000.0);
+                        if phase == gpui::DispatchPhase::Capture
+                            && lost
+                            && e.button == MouseButton::Left
+                            && cx.has_global::<PendingFileDragOut>()
+                        {
+                            hand_file_drag_to_os(weak_up.clone(), window, cx, true);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+            .into_any_element(),
+        )
+    }
+
+    /// Copies or moves `sources` into `dest_dir` from an internal or external drag-and-drop.
+    pub fn drop_files_into_dir(
+        &mut self,
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+        is_move: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let valid: Vec<PathBuf> = sources
+            .into_iter()
+            .filter(|src| {
+                *src != dest_dir
+                    && src.parent() != Some(dest_dir.as_path())
+                    && !dest_dir.starts_with(src)
+            })
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let src_bg = valid.clone();
+            let dst_bg = dest_dir.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { sys::copy_or_move_paths(&src_bg, &dst_bg, is_move) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(()) => {
+                        if is_move {
+                            let pairs: Vec<(PathBuf, PathBuf)> = valid
+                                .into_iter()
+                                .filter_map(|src| {
+                                    let name = src.file_name()?.to_owned();
+                                    Some((src, dest_dir.join(name)))
+                                })
+                                .collect();
+                            if !pairs.is_empty() {
+                                shell.push_undo(UndoAction::Move { pairs });
+                            }
+                        } else {
+                            let created: Vec<PathBuf> = valid
+                                .into_iter()
+                                .filter_map(|src| Some(dest_dir.join(src.file_name()?)))
+                                .collect();
+                            if !created.is_empty() {
+                                shell.push_undo(UndoAction::Copy { created });
+                            }
+                        }
+                    }
+                    Err(err) => log::warn!("drop_files_into_dir failed: {err}"),
+                }
+                let refresh_targets: Vec<(PaneId, TabLocation)> = shell
+                    .panes
+                    .iter()
+                    .filter_map(|(&pid, p)| {
+                        p.active().and_then(|t| match &t.location {
+                            TabLocation::Folder(_) => Some((pid, t.location.clone())),
+                            TabLocation::ThisPc => None,
+                        })
+                    })
+                    .collect();
+                for (pid, loc) in refresh_targets {
+                    shell.navigate_pane(pid, loc, NavKind::Refresh, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn move_cursor(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(pane) = self.panes.get_mut(&self.active_pane) else {
             return;

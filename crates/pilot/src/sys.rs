@@ -702,6 +702,27 @@ pub fn sync_default_file_manager(enable: bool, win_e: bool) -> Result<(), String
     }
 }
 
+/// Hands dragged local file paths to the OS drag-and-drop loop (Windows OLE `DoDragDrop`).
+/// Returns `Ok(true)` if items were moved out (caller should refresh), `Ok(false)` otherwise.
+pub fn drag_files_out(paths: &[PathBuf], after_lost_press: bool) -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        arke_platform::windows::fileops::drag_out(
+            paths,
+            arke_platform::types::DragOffers::ALL,
+            None,
+            after_lost_press,
+        )
+        .map(|out| matches!(out, Some(arke_platform::windows::fileops::DragOutcome::Moved)))
+        .map_err(|e| e.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (paths, after_lost_press);
+        Ok(false)
+    }
+}
+
 /// Restores `orig_path` from the Windows `$Recycle.Bin` on its volume if found.
 #[cfg(windows)]
 pub fn restore_from_recycle_bin(orig_path: &Path) -> std::io::Result<()> {
