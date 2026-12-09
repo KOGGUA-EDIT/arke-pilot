@@ -67,6 +67,24 @@ fn main() {
         }
         return;
     }
+    if args.first().map(String::as_str) == Some("ico") && args.len() == 4 {
+        let large_svg = std::fs::read(&args[1]).expect("read large SVG");
+        let small_svg = std::fs::read(&args[2]).expect("read small SVG");
+        let tree =
+            usvg::Tree::from_data(&large_svg, &usvg::Options::default()).expect("parse large SVG");
+        let small =
+            usvg::Tree::from_data(&small_svg, &usvg::Options::default()).expect("parse small SVG");
+        let mut dir = ico::IconDir::new(ico::ResourceType::Icon);
+        for size in ICO_SIZES {
+            let pixmap = render(if size <= SMALL_MAX { &small } else { &tree }, size);
+            let image = ico::IconImage::from_rgba_data(size, size, straight_rgba(&pixmap));
+            dir.add_entry(ico::IconDirEntry::encode(&image).expect("encode icon"));
+        }
+        let file = std::fs::File::create(&args[3]).expect("write ico");
+        dir.write(file).expect("write ico");
+        println!("generated {}", args[3]);
+        return;
+    }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/assets/brand");
     let load = |name: &str| {
         let svg = std::fs::read(root.join(name)).expect("read SVG");

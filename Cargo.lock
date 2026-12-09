@@ -391,6 +391,30 @@ name = "arke-notes"
 version = "0.12.1"
 
 [[package]]
+name = "arke-pilot"
+version = "0.12.1"
+dependencies = [
+ "arke-core",
+ "arke-platform",
+ "arke-ui",
+ "embed-resource",
+ "env_logger",
+ "flume",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "gpui-pre-windows",
+ "image",
+ "jiff",
+ "log",
+ "parking_lot",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+]
+
+[[package]]
 name = "arke-platform"
 version = "0.12.1"
 dependencies = [

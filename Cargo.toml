@@ -9,6 +9,7 @@ members = [
     "crates/platform",
     "crates/remote",
     "crates/ui",
+    "crates/pilot",
     "tools/genfiles",
     "tools/genicon",
     "tools/xtask",

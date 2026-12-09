@@ -1,0 +1,134 @@
+name: Arke Pilot Release
+
+on:
+  push:
+    tags:
+      - 'pilot-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. pilot-v0.12.1)'
+        required: false
+        default: 'pilot-v0.12.1'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-x64:
+    name: Windows x64 (Setup + Portable)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/install-inno-setup
+      - name: Build arke-pilot
+        run: cargo build -p arke-pilot --release
+      - name: Package Windows Installer & Portable Zip
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          if (-not $tag.StartsWith("pilot-v")) { $tag = "${{ inputs.tag }}" }
+          $ver = $tag.TrimStart("pilot-v")
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          iscc "/DAppVersion=$ver" "/DSourceExe=..\target\release\arke-pilot.exe" "/O..\dist" installer\arke-pilot.iss
+          Compress-Archive -Path target\release\arke-pilot.exe,LICENSE,crates\pilot\README.md -DestinationPath "dist\arke-pilot-$ver-windows-x64-portable.zip" -Force
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref_name, 'pilot-v') && github.ref_name || inputs.tag }}
+          files: dist/*
+
+  macos:
+    name: macOS (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: aarch64-apple-darwin
+            arch: arm64
+          - os: macos-13
+            target: x86_64-apple-darwin
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build arke-pilot (macOS)
+        env:
+          ARKE_UNPORTED: "1"
+        run: cargo build -p arke-pilot --release --target ${{ matrix.target }}
+      - name: Package macOS .app archive
+        run: |
+          TAG="${{ github.ref_name }}"
+          case "$TAG" in pilot-v*) ;; *) TAG="${{ inputs.tag }}" ;; esac
+          VER="${TAG#pilot-v}"
+          mkdir -p dist "dist/Arke Pilot.app/Contents/MacOS" "dist/Arke Pilot.app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/arke-pilot" "dist/Arke Pilot.app/Contents/MacOS/arke-pilot"
+          cp crates/pilot/assets/brand/pilot.svg "dist/Arke Pilot.app/Contents/Resources/pilot.svg"
+          cp LICENSE "dist/Arke Pilot.app/Contents/Resources/LICENSE"
+          cat > "dist/Arke Pilot.app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleName</key><string>Arke Pilot</string>
+            <key>CFBundleExecutable</key><string>arke-pilot</string>
+            <key>CFBundleIdentifier</key><string>io.arke.pilot</string>
+            <key>CFBundleVersion</key><string>${VER}</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict></plist>
+          EOF
+          tar -czf "dist/arke-pilot-${VER}-macos-${{ matrix.arch }}.tar.gz" -C dist "Arke Pilot.app"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref_name, 'pilot-v') && github.ref_name || inputs.tag }}
+          files: dist/arke-pilot-*.tar.gz
+
+  linux-x64:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install GPUI Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype6-dev libvulkan-dev pkg-config
+      - name: Build arke-pilot (Linux)
+        env:
+          ARKE_UNPORTED: "1"
+        run: cargo build -p arke-pilot --release
+      - name: Package Linux tar.gz
+        run: |
+          TAG="${{ github.ref_name }}"
+          case "$TAG" in pilot-v*) ;; *) TAG="${{ inputs.tag }}" ;; esac
+          VER="${TAG#pilot-v}"
+          STAGE="dist/arke-pilot-${VER}-linux-x86_64"
+          mkdir -p "$STAGE" dist
+          cp target/release/arke-pilot "$STAGE/arke-pilot"
+          cp crates/pilot/assets/brand/pilot.svg "$STAGE/pilot.svg"
+          cp LICENSE "$STAGE/LICENSE"
+          cp crates/pilot/README.md "$STAGE/README.md"
+          cat > "$STAGE/arke-pilot.desktop" <<EOF
+          [Desktop Entry]
+          Type=Application
+          Name=Arke Pilot
+          Exec=arke-pilot
+          Icon=pilot
+          Terminal=false
+          Categories=System;FileManager;
+          EOF
+          tar -czf "dist/arke-pilot-${VER}-linux-x86_64.tar.gz" -C dist "arke-pilot-${VER}-linux-x86_64"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref_name, 'pilot-v') && github.ref_name || inputs.tag }}
+          files: dist/arke-pilot-*.tar.gz

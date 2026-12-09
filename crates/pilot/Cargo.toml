@@ -1,0 +1,50 @@
+[package]
+name = "arke-pilot"
+description = "Material 3 File Pilot shell built on Arke's core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "arke-pilot"
+path = "src/main.rs"
+
+[dependencies]
+arke-core.workspace = true
+arke-platform.workspace = true
+arke-ui.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+flume.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
+jiff.workspace = true
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+gpui_windows.workspace = true
+windows-core.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Registry",
+    "Win32_System_Time",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+embed-resource = "3"
+
+[lints]
+workspace = true
