@@ -43,6 +43,10 @@ pub struct PilotConfig {
     pub sidebar_open: bool,
     /// Background surface darkness depth (`0.0..=1.0`, `1.0` maps darkest surface to `#000000`).
     pub surface_depth: f32,
+    /// Register Arke Pilot as the default Windows folder handler (`HKCU\Software\Classes\Folder`).
+    pub default_file_manager: bool,
+    /// Also intercept `Win+E` / File Explorer opennewwindow on Windows.
+    pub takeover_win_e: bool,
     /// Bookmarked folder paths.
     pub bookmarks: Vec<PathBuf>,
     /// Recently visited folder paths.
@@ -72,6 +76,8 @@ impl Default for PilotConfig {
             show_tooltips: true,
             sidebar_open: true,
             surface_depth: 0.0,
+            default_file_manager: false,
+            takeover_win_e: false,
             bookmarks: Vec::new(),
             recents: Vec::new(),
             favorite_context_actions: Vec::new(),

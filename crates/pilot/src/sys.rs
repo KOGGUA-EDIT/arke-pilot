@@ -667,6 +667,41 @@ pub fn shell_menu_fill_submenu(
     }
 }
 
+/// Registers or restores Arke Pilot as the Windows per-user folder handler (`Open folders in Arke Pilot`).
+pub fn sync_default_file_manager(enable: bool, win_e: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let cfg_path = crate::config::config_path();
+        let backup_path = cfg_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("pilot-folder-handler-backup.json");
+        let backup = arke_core::folder_handler::FileBackup(backup_path);
+        let reg = arke_platform::windows::registry::UserRegistry;
+        if enable {
+            arke_core::folder_handler::apply_mode(
+                &reg,
+                &backup,
+                &exe,
+                win_e,
+                arke_core::folder_handler::VerbMode::Command,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        } else {
+            arke_core::folder_handler::restore(&reg, &backup)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (enable, win_e);
+        Err("仅 Windows 支持接管系统文件管理器".to_owned())
+    }
+}
+
 /// Restores `orig_path` from the Windows `$Recycle.Bin` on its volume if found.
 #[cfg(windows)]
 pub fn restore_from_recycle_bin(orig_path: &Path) -> std::io::Result<()> {

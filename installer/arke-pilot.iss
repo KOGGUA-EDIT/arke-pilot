@@ -65,3 +65,6 @@ Name: "{autodesktop}\Arke Pilot"; Filename: "{app}\arke-pilot.exe"; IconFilename
 
 [Run]
 Filename: "{app}\arke-pilot.exe"; Description: "{cm:LaunchProgram,Arke Pilot}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\arke-pilot.exe"; Parameters: "--restore-explorer"; Flags: runhidden; RunOnceId: "RestoreExplorer"

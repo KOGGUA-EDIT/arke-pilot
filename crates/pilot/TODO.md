@@ -117,3 +117,7 @@
    - 完成 `config.rs` / `keymap.rs` / `sys.rs` / `shell.rs` 的 Linux & macOS 跨平台适配
    - 新增 `.github/workflows/pilot-release.yml`（推送 `pilot-v*` 标签自动发布 Windows 安装包/便携包、macOS arm64/x64 `.app` 与 Linux `x86_64` 包）
    - 新增 `crates/pilot/README.md`，明确采用与原版 Arke 一致的 `AGPL-3.0-only` 开源协议
+
+## 第十三轮反馈（已落地）
+1. **右键二级菜单间隙不断触**：为主菜单与二级菜单之间增加无缝悬停桥接热区（`pilot-context-submenu-wrap`，重叠主菜单边缘 `4px` 并覆盖 `6px` 视觉间隙），并添加 `220ms` 离开宽限期（`submenu_close_at`），正常移入二级菜单不再消失
+2. **接管系统文件管理器与 Win+E**：复用 `arke_core::folder_handler` 与 `arke_platform::windows::registry::UserRegistry`，在设置页新增「接管系统文件管理器」「同时接管 Win+E」「一键还原 Windows 资源管理器」开关，支持 `--restore-explorer`、`--home`、虚拟文件夹回落 `explorer.exe` 及卸载自动还原

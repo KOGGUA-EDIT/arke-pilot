@@ -19,10 +19,35 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::config::PilotConfig;
+use crate::pane::TabLocation;
 use crate::shell::PilotShell;
 
 fn main() {
     env_logger::init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--restore-explorer") {
+        let _ = sys::sync_default_file_manager(false, false);
+        return;
+    }
+
+    let initial_loc = if args.iter().any(|a| a == "--home") {
+        Some(TabLocation::ThisPc)
+    } else if let Some(raw_arg) = args.iter().find(|a| !a.starts_with('-')) {
+        let trimmed = raw_arg.trim_matches('"');
+        if trimmed.starts_with("::") || trimmed.to_ascii_lowercase().starts_with("shell:") {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(trimmed)
+                    .spawn();
+            }
+            return;
+        }
+        Some(TabLocation::Folder(std::path::PathBuf::from(trimmed)))
+    } else {
+        None
+    };
+
     let config = PilotConfig::load();
     motion::set_animations_enabled(config.animations);
     theme::sync_arke_ui(config.dark_mode, config.seed_color);
@@ -44,7 +69,7 @@ fn main() {
                 window_min_size: Some(size(px(820.0), px(520.0))),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| PilotShell::new(config, window, cx)),
+            move |window, cx| cx.new(|cx| PilotShell::new(config, initial_loc, window, cx)),
         );
 
         if let Err(err) = opened {

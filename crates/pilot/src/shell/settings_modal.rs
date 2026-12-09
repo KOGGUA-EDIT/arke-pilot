@@ -582,6 +582,79 @@ impl PilotShell {
             ));
         }
 
+        let mut integration_rows: Vec<AnyElement> = Vec::new();
+        if matches("接管系统文件管理器 默认资源管理器 win+e 还原") {
+            integration_rows.push(self.setting_row(
+                "接管系统文件管理器（双击文件夹用 Arke Pilot 打开）",
+                m3_switch(
+                    "sw-default-fm",
+                    self.switch_anim_val("sw-default-fm", self.config.default_file_manager),
+                    round,
+                    &scheme,
+                    cx.listener(|this, _, _, cx| {
+                        let next = !this.config.default_file_manager;
+                        match crate::sys::sync_default_file_manager(next, this.config.takeover_win_e)
+                        {
+                            Ok(()) => {
+                                this.config.default_file_manager = next;
+                                this.animate_switch("sw-default-fm", next);
+                                this.config.save();
+                            }
+                            Err(err) => {
+                                log::warn!("sync_default_file_manager failed: {err}");
+                            }
+                        }
+                        cx.notify();
+                    }),
+                ),
+            ));
+            integration_rows.push(self.setting_row(
+                "同时接管 Win+E 快捷键（需先开启接管）",
+                m3_switch(
+                    "sw-win-e",
+                    self.switch_anim_val("sw-win-e", self.config.takeover_win_e),
+                    round,
+                    &scheme,
+                    cx.listener(|this, _, _, cx| {
+                        let next = !this.config.takeover_win_e;
+                        if this.config.default_file_manager {
+                            if let Err(err) = crate::sys::sync_default_file_manager(true, next) {
+                                log::warn!("sync_default_file_manager win+e failed: {err}");
+                                cx.notify();
+                                return;
+                            }
+                        }
+                        this.config.takeover_win_e = next;
+                        this.animate_switch("sw-win-e", next);
+                        this.config.save();
+                        cx.notify();
+                    }),
+                ),
+            ));
+            integration_rows.push(self.setting_row(
+                "恢复默认资源管理器（清空注册表接管项）",
+                m3_pill_button(
+                    "btn-restore-explorer",
+                    "一键还原 Windows 资源管理器",
+                    Some(Icon::Refresh),
+                    false,
+                    round,
+                    &scheme,
+                    cx.listener(|this, _, _, cx| {
+                        if let Err(err) = crate::sys::sync_default_file_manager(false, false) {
+                            log::warn!("restore explorer failed: {err}");
+                        }
+                        this.config.default_file_manager = false;
+                        this.config.takeover_win_e = false;
+                        this.animate_switch("sw-default-fm", false);
+                        this.animate_switch("sw-win-e", false);
+                        this.config.save();
+                        cx.notify();
+                    }),
+                ),
+            ));
+        }
+
         div()
             .flex()
             .flex_col()
@@ -591,6 +664,9 @@ impl PilotShell {
             })
             .when(!browse_rows.is_empty(), |d| {
                 d.child(m3_segmented_group("浏览行为", browse_rows, round, &scheme))
+            })
+            .when(!integration_rows.is_empty(), |d| {
+                d.child(m3_segmented_group("系统集成（Windows）", integration_rows, round, &scheme))
             })
             .into_any_element()
     }

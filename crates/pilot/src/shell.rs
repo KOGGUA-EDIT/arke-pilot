@@ -228,6 +228,8 @@ pub struct ContextMenuState {
     pub menu_hovered: bool,
     /// Whether the pointer is currently inside the open cascading submenu card.
     pub submenu_hovered: bool,
+    /// Grace deadline before closing `open_submenu` when pointer leaves both cards.
+    pub submenu_close_at: Option<Instant>,
 }
 
 /// Converts a Windows Shell `Thumbnail` (RGBA) into a GPUI `RenderImage` (BGRA).
@@ -572,7 +574,12 @@ impl Focusable for PilotShell {
 
 impl PilotShell {
     /// Constructs the shell, spawns background drive/place discovery and kernel event loop.
-    pub fn new(mut config: PilotConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        mut config: PilotConfig,
+        initial_loc: Option<TabLocation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         if config.bookmarks.is_empty() {
             let imported = sys::load_file_pilot_bookmarks();
             if !imported.is_empty() {
@@ -664,11 +671,13 @@ impl PilotShell {
 
         let first_pane_id = PaneId(1);
         let first_tab_id = TabId(2);
-        let start_loc = config
-            .recents
-            .first()
-            .cloned()
-            .map_or(TabLocation::ThisPc, TabLocation::Folder);
+        let start_loc = initial_loc.unwrap_or_else(|| {
+            config
+                .recents
+                .first()
+                .cloned()
+                .map_or(TabLocation::ThisPc, TabLocation::Folder)
+        });
 
         let first_pane = Self::build_pane(
             first_pane_id,
@@ -1306,6 +1315,18 @@ impl PilotShell {
                 && let Some(sm) = m.shell_menu
             {
                 sys::shell_menu_release(sm.session);
+            }
+        }
+        if let Some(m) = &mut self.context_menu
+            && let Some(deadline) = m.submenu_close_at
+        {
+            if m.menu_hovered || m.submenu_hovered {
+                m.submenu_close_at = None;
+            } else if now >= deadline {
+                m.submenu_close_at = None;
+                m.open_submenu = None;
+            } else {
+                active = true;
             }
         }
 
@@ -1976,6 +1997,7 @@ impl PilotShell {
             submenu_row_bounds: Rc::new(RefCell::new(HashMap::new())),
             menu_hovered: false,
             submenu_hovered: false,
+            submenu_close_at: None,
         });
         self.context_menu_anim =
             AnimTrack::from_to(0.0, 1.0, 220, CurveKind::EmphasizedDecelerate);
@@ -4016,6 +4038,7 @@ impl PilotShell {
                             let Some(m) = &mut this.context_menu else {
                                 return;
                             };
+                            m.submenu_close_at = None;
                             this.submenu_anim = AnimTrack::from_to(
                                 0.0,
                                 1.0,
@@ -4170,8 +4193,11 @@ impl PilotShell {
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if let Some(m) = &mut this.context_menu {
                     m.menu_hovered = *hovered;
-                    if !*hovered && !m.submenu_hovered && m.open_submenu.is_some() {
-                        m.open_submenu = None;
+                    if *hovered {
+                        m.submenu_close_at = None;
+                    } else if !m.submenu_hovered && m.open_submenu.is_some() {
+                        m.submenu_close_at =
+                            Some(Instant::now() + std::time::Duration::from_millis(220));
                         cx.notify();
                     }
                 }
@@ -4246,10 +4272,13 @@ impl PilotShell {
             };
             let pt = (f32::from(menu.pos.x) as i32, f32::from(menu.pos.y) as i32);
             let sub_w = 240.0 * scale;
-            let sub_left = if left_px + menu_w + sub_w + 12.0 > f32::from(vp.width) {
-                (left_px - sub_w - 6.0).max(8.0)
+            let gap = 6.0;
+            let overlap = 4.0;
+            let open_left = left_px + menu_w + sub_w + 12.0 > f32::from(vp.width);
+            let wrap_left = if open_left {
+                (left_px - sub_w - gap).max(8.0)
             } else {
-                left_px + menu_w + 6.0
+                left_px + menu_w - overlap
             };
             let measured_top = menu
                 .submenu_row_bounds
@@ -4385,33 +4414,43 @@ impl PilotShell {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                    if let Some(m) = &mut this.context_menu {
-                        m.submenu_hovered = *hovered;
-                        if !*hovered && !m.menu_hovered && m.open_submenu.is_some() {
-                            m.open_submenu = None;
-                            cx.notify();
-                        }
-                    }
-                }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .children(sub_rows)
                 .into_any_element();
 
+            let mut wrap = div()
+                .id("pilot-context-submenu-wrap")
+                .absolute()
+                .left(px(wrap_left))
+                .top(px(sub_top))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if let Some(m) = &mut this.context_menu {
+                        m.submenu_hovered = *hovered;
+                        if *hovered {
+                            m.submenu_close_at = None;
+                        } else if !m.menu_hovered && m.open_submenu.is_some() {
+                            m.submenu_close_at =
+                                Some(Instant::now() + std::time::Duration::from_millis(220));
+                            cx.notify();
+                        }
+                    }
+                }));
+            if open_left {
+                wrap = wrap.pr(px(gap + overlap));
+            } else {
+                wrap = wrap.pl(px(gap + overlap));
+            }
+
             Some(
-                div()
-                    .absolute()
-                    .left(px(sub_left))
-                    .top(px(sub_top))
-                    .child(drawer_shell(
-                        sub_p,
-                        sub_est_h,
-                        DrawerDirection::Down,
-                        round,
-                        &scheme,
-                        sub_card,
-                    ))
-                    .into_any_element(),
+                wrap.child(drawer_shell(
+                    sub_p,
+                    sub_est_h,
+                    DrawerDirection::Down,
+                    round,
+                    &scheme,
+                    sub_card,
+                ))
+                .into_any_element(),
             )
         });
 
