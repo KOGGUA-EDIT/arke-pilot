@@ -801,6 +801,8 @@ pub struct PaneState {
     pub tab_strip_left: Rc<Cell<f32>>,
     /// Measured bounds of breadcrumb segments for adaptive double-click path popup anchoring.
     pub crumb_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Measured inner width of the Details header container for responsive column scaling.
+    pub details_width: Rc<Cell<f32>>,
     /// Animated X offset of the active tab's shared sliding pill.
     pub tab_pill_x: AnimTrack,
     /// Animated width of the active tab's shared sliding pill.
@@ -832,5 +834,83 @@ impl PaneState {
     /// Returns a mutable reference to the active tab.
     pub fn active_mut(&mut self) -> Option<&mut TabState> {
         self.tabs.get_mut(self.active_tab)
+    }
+
+    /// Computes effective Details/Tree column widths `(type, mod, created, size, scale)` so `名称` never collapses.
+    pub fn effective_details_cols(&self) -> (f32, f32, f32, f32, f32) {
+        compute_effective_details_cols(
+            self.details_width.get(),
+            (
+                self.col_type_w,
+                self.col_mod_w,
+                self.col_created_w,
+                self.col_size_w,
+            ),
+        )
+    }
+}
+
+/// Scales right-side Details columns proportionally when a pane is narrow so `名称` retains readable width.
+pub fn compute_effective_details_cols(
+    measured_inner_w: f32,
+    raw: (f32, f32, f32, f32),
+) -> (f32, f32, f32, f32, f32) {
+    const INNER_PAD_X: f32 = 16.0;
+    const DIVIDERS_W: f32 = 32.0;
+
+    let content_w = (measured_inner_w - INNER_PAD_X).max(0.0);
+    if content_w <= 1.0 {
+        return (raw.0, raw.1, raw.2, raw.3, 1.0);
+    }
+    let raw_right = raw.0 + raw.1 + raw.2 + raw.3;
+    let min_name_w = (content_w * 0.38)
+        .clamp(150.0, 220.0)
+        .min((content_w - DIVIDERS_W).max(0.0));
+    let max_right = (content_w - DIVIDERS_W - min_name_w).max(0.0);
+    let scale = if raw_right > max_right && raw_right > 1.0 {
+        (max_right / raw_right).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (
+        raw.0 * scale,
+        raw.1 * scale,
+        raw.2 * scale,
+        raw.3 * scale,
+        scale,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_effective_details_cols;
+
+    #[test]
+    fn unmeasured_width_keeps_raw_columns() {
+        let raw = (110.0, 146.0, 146.0, 92.0);
+        let (t, m, c, s, scale) = compute_effective_details_cols(0.0, raw);
+        assert!((scale - 1.0).abs() < 1e-5);
+        assert_eq!((t, m, c, s), raw);
+    }
+
+    #[test]
+    fn wide_pane_keeps_raw_columns() {
+        let raw = (110.0, 146.0, 146.0, 92.0);
+        let (t, m, c, s, scale) = compute_effective_details_cols(833.0, raw);
+        assert!((scale - 1.0).abs() < 1e-5);
+        assert_eq!((t, m, c, s), raw);
+    }
+
+    #[test]
+    fn narrow_split_pane_preserves_name_column_width() {
+        let raw = (110.0, 146.0, 146.0, 92.0);
+        let measured = 448.0;
+        let (t, m, c, s, scale) = compute_effective_details_cols(measured, raw);
+        assert!(scale < 1.0);
+        let content_w = measured - 16.0;
+        let eff_right = t + m + c + s;
+        let name_w = content_w - 32.0 - eff_right;
+        assert!(name_w >= 150.0 - 1e-3);
+        assert!((eff_right + 32.0 + name_w - content_w).abs() < 1e-3);
     }
 }

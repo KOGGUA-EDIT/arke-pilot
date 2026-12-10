@@ -842,6 +842,8 @@ impl PilotShell {
         let scheme = self.scheme;
         let round = self.config.round_corners;
         let sort = tab.sort;
+        let (eff_type, eff_mod, eff_created, eff_size, col_scale) = pane.effective_details_cols();
+        let col_px = if col_scale < 0.75 { 4.0 } else { 8.0 };
 
         // Clean non-intrusive column header: no heavy filled box on sorted column.
         let col_hdr = |id: &'static str, label: &'static str, col: SortColumn, width: Option<f32>| {
@@ -862,12 +864,14 @@ impl PilotShell {
             let mut el = div()
                 .id((id, pane_id.0))
                 .h(px(30.0))
-                .px(px(8.0))
+                .px(px(col_px))
                 .rounded(r(8.0, round))
                 .border_1()
                 .border_color(with_alpha(scheme.surface, 0.0))
                 .hover(move |s| s.bg(hov_bg).border_color(scheme.primary))
                 .cursor(CursorStyle::PointingHand)
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .flex()
                 .items_center()
                 .text_size(px(12.0))
@@ -920,6 +924,7 @@ impl PilotShell {
                             start_x: f32::from(ev.position.x),
                             start_left_w,
                             start_right_w,
+                            scale: col_scale,
                         });
                         cx.stop_propagation();
                     }),
@@ -931,6 +936,7 @@ impl PilotShell {
         let cw_mod = pane.col_mod_w;
         let cw_created = pane.col_created_w;
         let cw_size = pane.col_size_w;
+        let dw = std::rc::Rc::clone(&pane.details_width);
 
         let header = div()
             .w_full()
@@ -941,19 +947,35 @@ impl PilotShell {
             .items_center()
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .px(px(8.0))
                     .flex()
                     .items_center()
+                    .child(
+                        gpui::canvas(
+                            move |bounds, window, _| {
+                                let w = f32::from(bounds.size.width);
+                                if (w - dw.get()).abs() > 0.5 {
+                                    dw.set(w);
+                                    window.refresh();
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .child(col_hdr("hdr-name", "名称", SortColumn::Name, None))
                     .child(col_div("cdiv-type", ColKind::Type, 0.0, cw_type))
-                    .child(col_hdr("hdr-type", "类型", SortColumn::Type, Some(cw_type)))
+                    .child(col_hdr("hdr-type", "类型", SortColumn::Type, Some(eff_type)))
                     .child(col_div("cdiv-mod", ColKind::Modified, cw_type, cw_mod))
-                    .child(col_hdr("hdr-mod", "修改日期", SortColumn::Modified, Some(cw_mod)))
+                    .child(col_hdr("hdr-mod", "修改日期", SortColumn::Modified, Some(eff_mod)))
                     .child(col_div("cdiv-created", ColKind::Created, cw_mod, cw_created))
-                    .child(col_hdr("hdr-created", "创建日期", SortColumn::Created, Some(cw_created)))
+                    .child(col_hdr("hdr-created", "创建日期", SortColumn::Created, Some(eff_created)))
                     .child(col_div("cdiv-size", ColKind::Size, cw_created, cw_size))
-                    .child(col_hdr("hdr-size", "大小", SortColumn::Size, Some(cw_size))),
+                    .child(col_hdr("hdr-size", "大小", SortColumn::Size, Some(eff_size))),
             );
 
         let len = if tab.view_mode == ViewMode::Tree {
@@ -1131,6 +1153,8 @@ impl PilotShell {
         let tree_p = tab.tree_anim.value().clamp(0.0, 1.0);
         let expanded_prefix = tab.last_expanded_prefix.as_deref();
         let rec_mode = tab.filter_subfolders && !tab.filter_text.trim().is_empty();
+        let (eff_type, eff_mod, eff_created, eff_size, col_scale) = pane.effective_details_cols();
+        let col_px = if col_scale < 0.75 { 4.0 } else { 8.0 };
 
         let mut out = Vec::with_capacity(range.len());
         for idx in range {
@@ -1408,8 +1432,8 @@ impl PilotShell {
                 .child(div().w(px(8.0)).flex_shrink_0())
                 .child(
                     div()
-                        .w(px(pane.col_type_w))
-                        .px(px(8.0))
+                        .w(px(eff_type))
+                        .px(px(col_px))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -1420,8 +1444,8 @@ impl PilotShell {
                 .child(div().w(px(8.0)).flex_shrink_0())
                 .child(
                     div()
-                        .w(px(pane.col_mod_w))
-                        .px(px(8.0))
+                        .w(px(eff_mod))
+                        .px(px(col_px))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -1432,8 +1456,8 @@ impl PilotShell {
                 .child(div().w(px(8.0)).flex_shrink_0())
                 .child(
                     div()
-                        .w(px(pane.col_created_w))
-                        .px(px(8.0))
+                        .w(px(eff_created))
+                        .px(px(col_px))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -1444,8 +1468,8 @@ impl PilotShell {
                 .child(div().w(px(8.0)).flex_shrink_0())
                 .child(
                     div()
-                        .w(px(pane.col_size_w))
-                        .px(px(8.0))
+                        .w(px(eff_size))
+                        .px(px(col_px))
                         .flex_shrink_0()
                         .overflow_hidden()
                         .whitespace_nowrap()

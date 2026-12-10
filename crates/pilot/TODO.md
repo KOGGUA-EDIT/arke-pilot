@@ -126,3 +126,7 @@
 1. **文件跨软件双向拖放（Windows OLE 拖出 + 外部拖入 + 窗格间拖拽）**：
    - 接入 `arke_platform::windows::fileops::drag_out`（OLE `DoDragDrop`），在 `render_file_drag_out_watch` 监听鼠标拖出窗口或 Alt+Tab 切窗时自动移交系统拖放循环，支持拖向浏览器、聊天软件、编辑器、桌面及资源管理器等第三方软件
    - 在详情/文件树/列表行、图标网格与窗格容器中接入 `DragFilesPayload`（多选批量拖拽、拖入子文件夹、按住 `Ctrl` 复制）与 `gpui::ExternalPaths`（从外部拖入文件复制/按住 `Shift` 移动），并接入 `Ctrl+Z` 撤回栈
+
+- [x] Round 15（详情视图窄窗格列宽自适应比例）：
+  - [x] 在 `PaneState` 中通过 `details_width` 测量详情表头实际宽度，并由 `compute_effective_details_cols` 按比例自适应缩放右侧 `类型`/`修改日期`/`创建日期`/`大小` 列，保证 `名称` 列在窄分栏或还原窗口时始终保留可读宽度（不再被压成 0px）
+  - [x] `ColResizeDrag` 接入缩放系数 `scale`，窄窗格下拖动列分隔线依然与鼠标 1:1 同步

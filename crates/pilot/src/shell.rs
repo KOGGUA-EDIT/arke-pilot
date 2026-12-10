@@ -365,6 +365,8 @@ pub struct ColResizeDrag {
     pub start_left_w: f32,
     /// Right column width at drag start.
     pub start_right_w: f32,
+    /// Effective column scale factor at drag start (`<= 1.0`).
+    pub scale: f32,
 }
 
 /// Active inline file/folder rename state.
@@ -1002,6 +1004,7 @@ impl PilotShell {
             tab_bounds: Rc::new(RefCell::new(HashMap::new())),
             tab_strip_left: Rc::new(Cell::new(0.0)),
             crumb_bounds: Rc::new(RefCell::new(HashMap::new())),
+            details_width: Rc::new(Cell::new(0.0)),
             tab_pill_x: AnimTrack::settled(0.0),
             tab_pill_w: AnimTrack::settled(0.0),
             tab_pill_ready: false,
@@ -2774,7 +2777,7 @@ impl Render for PilotShell {
                 } else if let Some(cr) = this.col_resize
                     && let Some(pane) = this.panes.get_mut(&cr.pane_id)
                 {
-                    let delta = f32::from(ev.position.x) - cr.start_x;
+                    let delta = (f32::from(ev.position.x) - cr.start_x) / cr.scale.max(0.15);
                     let min_w = 64.0_f32;
                     match cr.kind {
                         ColKind::Type => {
