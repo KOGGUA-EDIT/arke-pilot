@@ -75,6 +75,18 @@ actions!(
         CursorUp,
         /// Move list cursor down.
         CursorDown,
+        /// Extend selection upward by one item.
+        SelectUp,
+        /// Extend selection downward by one item.
+        SelectDown,
+        /// Jump cursor to the first item.
+        CursorHome,
+        /// Jump cursor to the last item.
+        CursorEnd,
+        /// Extend selection to the first item.
+        SelectHome,
+        /// Extend selection to the last item.
+        SelectEnd,
         /// Expand folder in Tree view, or open selected folder.
         TreeExpandOrOpen,
         /// Collapse folder in Tree view, or jump to parent folder.
@@ -101,6 +113,8 @@ actions!(
         CopyFullPath,
         /// Undo the last file operation (rename, new folder, delete, copy, move).
         Undo,
+        /// Open Properties dialog for the selected item or current folder.
+        OpenProperties,
         /// Dismiss active modal, dropdown, or recording state.
         DismissOverlay,
     ]
@@ -180,8 +194,15 @@ pub static COMMANDS: &[CommandMeta] = &[
     cmd!("new_folder", "新建文件夹", "文件操作", "ctrl-shift-n", true, NewFolder),
     cmd!("copy_full_path", "复制完整路径", "文件操作", "ctrl-alt-c", true, CopyFullPath),
     cmd!("undo", "撤销上一步文件操作", "文件操作", "ctrl-z", true, Undo),
+    cmd!("open_properties", "查看属性", "文件操作", "alt-enter", true, OpenProperties),
     cmd!("cursor_up", "向上移动光标", "文件列表", "up", false, CursorUp),
     cmd!("cursor_down", "向下移动光标", "文件列表", "down", false, CursorDown),
+    cmd!("select_up", "向上扩展选择", "文件列表", "shift-up", false, SelectUp),
+    cmd!("select_down", "向下扩展选择", "文件列表", "shift-down", false, SelectDown),
+    cmd!("cursor_home", "跳到首项", "文件列表", "home", false, CursorHome),
+    cmd!("cursor_end", "跳到末项", "文件列表", "end", false, CursorEnd),
+    cmd!("select_home", "向上扩展至首项", "文件列表", "shift-home", false, SelectHome),
+    cmd!("select_end", "向下扩展至末项", "文件列表", "shift-end", false, SelectEnd),
     cmd!("tree_expand", "展开目录 / 进入", "文件列表", "right", false, TreeExpandOrOpen),
     cmd!("tree_collapse", "折叠目录 / 返回上级", "文件列表", "left", false, TreeCollapseOrParent),
     cmd!("open_selected", "打开选中项", "文件列表", "enter", false, OpenSelected),
@@ -255,7 +276,16 @@ pub fn display_key(binding: &str) -> String {
             "ctrl" => "Ctrl".to_owned(),
             "shift" => "Shift".to_owned(),
             "alt" => "Alt".to_owned(),
-            "win" | "cmd" | "super" => "Win".to_owned(),
+            "win" | "cmd" | "super" => {
+                #[cfg(windows)]
+                {
+                    "Win".to_owned()
+                }
+                #[cfg(not(windows))]
+                {
+                    "Super".to_owned()
+                }
+            }
             "\\" => "\\".to_owned(),
             "," => ",".to_owned(),
             "left" => "←".to_owned(),

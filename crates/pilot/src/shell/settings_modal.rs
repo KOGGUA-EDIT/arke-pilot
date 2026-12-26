@@ -3,7 +3,7 @@
 use arke_core::NavKind;
 use arke_ui::assets::Icon;
 use gpui::{
-    AnyElement, Context, CursorStyle, StatefulInteractiveElement, div, prelude::*, px, svg,
+    AnyElement, Context, CursorStyle, StatefulInteractiveElement, Window, div, prelude::*, px, svg,
 };
 
 use super::{OverlayState, PilotShell, SettingsTab};
@@ -11,15 +11,16 @@ use crate::keymap::{self, COMMANDS};
 use crate::motion::{AnimTrack, CurveKind};
 use crate::theme::{self, PRESETS, state_hover, state_pressed};
 use crate::widgets::{
-    m3_keycap, m3_pill_button, m3_scrollbar, m3_segmented_group, m3_slider, m3_switch,
-    modal_drawer_shell, r,
+    PopoverTransformSpec, m3_keycap, m3_pill_button, m3_scrollbar, m3_segmented_group, m3_slider,
+    m3_switch, popover_transform_shell, r,
 };
 
 impl PilotShell {
-    /// Renders the centered Settings modal over a dimmed scrim.
+    /// Renders the centered Settings modal using Popover Container Transform (`1.0/680`).
     pub fn render_settings_modal(
         &self,
         active_tab: SettingsTab,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let round = self.config.round_corners;
@@ -91,10 +92,8 @@ impl PilotShell {
         let modal = div()
             .id("settings-modal-card")
             .occlude()
-            .w(px(740.0))
-            .h(px(580.0))
-            .rounded(r(24.0, round))
-            .bg(scheme.surface_container_low)
+            .w_full()
+            .h_full()
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -277,14 +276,20 @@ impl PilotShell {
                     ),
             );
 
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width);
+        let vh = f32::from(vp.height);
+        let target_w = 740.0_f32.min((vw - 24.0).max(320.0));
+        let target_h = 580.0_f32.min((vh - 24.0).max(280.0));
+        let target_x = ((vw - target_w) * 0.5).max(12.0);
+        let target_y = ((vh - target_h) * 0.5).max(12.0);
+
         div()
             .id("settings-scrim")
             .occlude()
             .absolute()
             .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
+            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.34 * modal_p))
             .child(crate::widgets::capture_scroll_overlay(|_, _, _| {}))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -292,11 +297,22 @@ impl PilotShell {
                     this.close_settings_modal(window, cx);
                 }),
             )
-            .child(modal_drawer_shell(
-                modal_p,
-                580.0,
-                round,
-                &scheme,
+            .child(popover_transform_shell(
+                PopoverTransformSpec {
+                    measure_key: "settings-modal".to_owned(),
+                    measured_heights: self.popover_heights.clone(),
+                    origin: self.settings_origin,
+                    origin_bg: scheme.surface_container_lowest,
+                    target_x,
+                    target_y,
+                    target_w,
+                    target_h,
+                    target_bg: scheme.surface_container_low,
+                    progress: modal_p,
+                    round_corners: round,
+                    border_color: Some(scheme.outline_variant),
+                    fixed_h: true,
+                },
                 modal.into_any_element(),
             ))
             .into_any_element()
@@ -583,9 +599,26 @@ impl PilotShell {
         }
 
         let mut integration_rows: Vec<AnyElement> = Vec::new();
-        if matches("接管系统文件管理器 默认资源管理器 win+e 还原") {
-            integration_rows.push(self.setting_row(
+        if matches("接管系统文件管理器 默认资源管理器 win+e super+e 还原 mime") {
+            #[cfg(windows)]
+            let (label_takeover, label_win_e, label_restore, btn_restore, group_title) = (
                 "接管系统文件管理器（双击文件夹用 Arke Pilot 打开）",
+                "同时接管 Win+E 快捷键（需先开启接管）",
+                "恢复默认资源管理器（清空注册表接管项）",
+                "一键还原 Windows 资源管理器",
+                "系统集成（Windows）",
+            );
+            #[cfg(not(windows))]
+            let (label_takeover, label_win_e, label_restore, btn_restore, group_title) = (
+                "接管系统文件管理器（系统默认用 Arke Pilot 打开文件夹）",
+                "同时接管 Super+E（Win+E）快捷键（需先开启接管）",
+                "恢复系统默认文件管理器（还原 MIME 关联与快捷键）",
+                "一键还原默认文件管理器",
+                "系统集成（Linux）",
+            );
+
+            integration_rows.push(self.setting_row(
+                label_takeover,
                 m3_switch(
                     "sw-default-fm",
                     self.switch_anim_val("sw-default-fm", self.config.default_file_manager),
@@ -609,7 +642,7 @@ impl PilotShell {
                 ),
             ));
             integration_rows.push(self.setting_row(
-                "同时接管 Win+E 快捷键（需先开启接管）",
+                label_win_e,
                 m3_switch(
                     "sw-win-e",
                     self.switch_anim_val("sw-win-e", self.config.takeover_win_e),
@@ -632,10 +665,27 @@ impl PilotShell {
                 ),
             ));
             integration_rows.push(self.setting_row(
-                "恢复默认资源管理器（清空注册表接管项）",
+                "关闭窗口后后台常驻（再次打开秒开）",
+                m3_switch(
+                    "sw-bg-resident",
+                    self.switch_anim_val("sw-bg-resident", self.config.background_resident),
+                    round,
+                    &scheme,
+                    cx.listener(|this, _, _, cx| {
+                        let next = !this.config.background_resident;
+                        this.config.background_resident = next;
+                        crate::set_resident_enabled(next);
+                        this.animate_switch("sw-bg-resident", next);
+                        this.config.save();
+                        cx.notify();
+                    }),
+                ),
+            ));
+            integration_rows.push(self.setting_row(
+                label_restore,
                 m3_pill_button(
                     "btn-restore-explorer",
-                    "一键还原 Windows 资源管理器",
+                    btn_restore,
                     Some(Icon::Refresh),
                     false,
                     round,
@@ -653,6 +703,19 @@ impl PilotShell {
                     }),
                 ),
             ));
+
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .when(!appearance_rows.is_empty(), |d| {
+                    d.child(m3_segmented_group("外观与动效", appearance_rows, round, &scheme))
+                })
+                .when(!browse_rows.is_empty(), |d| {
+                    d.child(m3_segmented_group("浏览行为", browse_rows, round, &scheme))
+                })
+                .child(m3_segmented_group(group_title, integration_rows, round, &scheme))
+                .into_any_element();
         }
 
         div()
@@ -664,9 +727,6 @@ impl PilotShell {
             })
             .when(!browse_rows.is_empty(), |d| {
                 d.child(m3_segmented_group("浏览行为", browse_rows, round, &scheme))
-            })
-            .when(!integration_rows.is_empty(), |d| {
-                d.child(m3_segmented_group("系统集成（Windows）", integration_rows, round, &scheme))
             })
             .into_any_element()
     }

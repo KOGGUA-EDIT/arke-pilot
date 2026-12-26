@@ -13,10 +13,12 @@ use arke_core::{
     NavKind, NavPage, SortColumn, SortSpec,
 };
 use arke_ui::text_input::TextInput;
-use gpui::{Bounds, Entity, Pixels, UniformListScrollHandle};
+use gpui::{
+    Bounds, Entity, Pixels, ScrollHandle, ScrollStrategy, UniformListScrollHandle, point, px,
+};
 
 use crate::layout::{PaneId, TabId};
-use crate::motion::{AnimTrack, CurveKind};
+use crate::motion::{AnimTrack, CurveKind, SpringState};
 
 /// Message delivered from background `DirService` threads to the UI loop.
 #[derive(Debug)]
@@ -140,11 +142,23 @@ pub enum DriveSortColumn {
     UsedPct,
 }
 
+/// Returns `true` when `raw` refers to the virtual Trash location (`trash:/`, `回收站`, etc.).
+pub fn is_trash_path_str(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed == "回收站" {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "trash:" || lower.starts_with("trash:/")
+}
+
 /// Where a tab is currently navigated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TabLocation {
     /// Virtual "This PC" overview showing mounted drives.
     ThisPc,
+    /// Virtual aggregated FreeDesktop Trash view.
+    Trash,
     /// A real filesystem folder.
     Folder(PathBuf),
 }
@@ -154,6 +168,7 @@ impl TabLocation {
     pub fn to_core(&self) -> Location {
         match self {
             Self::ThisPc => Location::Page(NavPage::Home),
+            Self::Trash => Location::Folder(PathBuf::from("trash:/")),
             Self::Folder(p) => Location::Folder(p.clone()),
         }
     }
@@ -162,6 +177,7 @@ impl TabLocation {
     pub fn from_core(loc: &Location) -> Self {
         match loc {
             Location::Page(_) => Self::ThisPc,
+            Location::Folder(p) if p.to_str().is_some_and(is_trash_path_str) => Self::Trash,
             Location::Folder(p) => Self::Folder(p.clone()),
         }
     }
@@ -402,6 +418,10 @@ pub struct TabState {
     pub recursive_loading: bool,
     /// Selected row names (relative names in Tree mode, plain names otherwise).
     pub selected: HashSet<Arc<str>>,
+    /// Anchor index for Shift+click and Shift+arrow range selection.
+    pub selection_anchor: Option<usize>,
+    /// Window-space bounds of rendered visible entries for marquee box selection.
+    pub item_bounds: Rc<RefCell<HashMap<usize, (Arc<str>, Bounds<Pixels>)>>>,
     /// Keyboard cursor index in the visible list.
     pub cursor: Option<usize>,
     /// Error message if listing failed.
@@ -410,8 +430,14 @@ pub struct TabState {
     pub loading: bool,
     /// Scroll handle for virtualized list.
     pub list_scroll: UniformListScrollHandle,
+    /// Scroll handle for icon grid view.
+    pub grid_scroll: ScrollHandle,
+    /// Entry key temporarily pinned to index 0 (e.g. a newly created folder while naming).
+    pub pinned_top_entry: Option<Arc<str>>,
     /// Generation of the most recent navigation request.
     pub pending_gen: Gen,
+    /// True once initial listing has been triggered (or unnecessary, e.g. `ThisPc`).
+    pub loaded: bool,
     /// Entrance animation track when a new tab is opened.
     pub enter_anim: AnimTrack,
     /// Emphasized smooth vertical scroll track for `list_scroll`.
@@ -445,6 +471,21 @@ impl TabState {
         tx: &flume::Sender<KernelMsg>,
         show_hidden: bool,
     ) -> Self {
+        Self::new_with_load(id, pane_id, location, fs, tx, show_hidden, true, true)
+    }
+
+    /// Creates a new tab, optionally deferring directory listing until the tab becomes active.
+    #[expect(clippy::too_many_arguments, reason = "constructs tab with service and load options")]
+    pub fn new_with_load(
+        id: TabId,
+        pane_id: PaneId,
+        location: TabLocation,
+        fs: &Arc<dyn Fs>,
+        tx: &flume::Sender<KernelMsg>,
+        show_hidden: bool,
+        load_now: bool,
+        animate_enter: bool,
+    ) -> Self {
         let tx_clone = tx.clone();
         let service = DirService::new(
             Arc::clone(fs),
@@ -465,12 +506,16 @@ impl TabState {
             then: [None, None],
             sections: None,
         };
+        let initial_model_path = match &location {
+            TabLocation::Folder(p) => p.clone(),
+            TabLocation::ThisPc | TabLocation::Trash => PathBuf::new(),
+        };
         let mut tab = Self {
             id,
             location: location.clone(),
             history: History::default(),
             service,
-            model: DirModel::new(PathBuf::new(), 0, sort),
+            model: DirModel::new(initial_model_path, 0, sort),
             tree: InlineTree::new(),
             sort,
             view_mode: ViewMode::Details,
@@ -486,12 +531,21 @@ impl TabState {
             recursive_gen: 0,
             recursive_loading: false,
             selected: HashSet::new(),
+            selection_anchor: None,
+            item_bounds: Rc::new(RefCell::new(HashMap::new())),
             cursor: None,
             error: None,
             loading: false,
             list_scroll: UniformListScrollHandle::new(),
+            grid_scroll: ScrollHandle::new(),
+            pinned_top_entry: None,
             pending_gen: 0,
-            enter_anim: AnimTrack::from_to(0.0, 1.0, 260, CurveKind::EmphasizedDecelerate),
+            loaded: matches!(location, TabLocation::ThisPc | TabLocation::Trash),
+            enter_anim: if animate_enter {
+                AnimTrack::from_to(0.0, 1.0, 260, CurveKind::EmphasizedDecelerate)
+            } else {
+                AnimTrack::settled(1.0)
+            },
             scroll_anim: AnimTrack::settled(0.0),
             scroll_target_y: 0.0,
             slide_x: AnimTrack::settled(0.0),
@@ -502,8 +556,19 @@ impl TabState {
             cached_total_dirs: 0,
             cached_total_files: 0,
         };
-        tab.navigate(location, NavKind::New, show_hidden);
+        if load_now {
+            tab.navigate(location, NavKind::New, show_hidden);
+        }
         tab
+    }
+
+    /// Triggers the initial directory listing if this tab was created lazily.
+    pub fn ensure_loaded(&mut self, show_hidden: bool) {
+        if self.loaded {
+            return;
+        }
+        let loc = self.location.clone();
+        self.navigate(loc, NavKind::Refresh, show_hidden);
     }
 
     /// Rebinds this tab's `DirService` sink when moved to another `PaneId`.
@@ -530,6 +595,9 @@ impl TabState {
             self.pending_gen = generation;
             self.model = DirModel::new(path.clone(), generation, self.sort);
             self.loading = true;
+            self.loaded = true;
+        } else {
+            self.loaded = true;
         }
     }
 
@@ -545,6 +613,7 @@ impl TabState {
 
     /// Navigates this tab to `target`.
     pub fn navigate(&mut self, target: TabLocation, kind: NavKind, show_hidden: bool) {
+        self.loaded = true;
         let prev = self.location.to_core();
         let next = target.to_core();
         let is_same_refresh = kind == NavKind::Refresh && prev == next;
@@ -557,6 +626,8 @@ impl TabState {
             self.tree.clear();
             self.chevron_anims.clear();
             self.selected.clear();
+            self.selection_anchor = None;
+            self.item_bounds.borrow_mut().clear();
             self.cursor = None;
             self.filter_text.clear();
             self.filtered_entries = None;
@@ -565,6 +636,8 @@ impl TabState {
             self.recursive_gen = self.recursive_gen.wrapping_add(1);
             self.scroll_anim.snap(0.0);
             self.scroll_target_y = 0.0;
+            self.pinned_top_entry = None;
+            self.grid_scroll.set_offset(point(px(0.0), px(0.0)));
         }
 
         if kind != NavKind::Refresh {
@@ -578,12 +651,12 @@ impl TabState {
                         self.trail_path = Some(path.clone());
                     }
                 }
-                TabLocation::ThisPc => {}
+                TabLocation::ThisPc | TabLocation::Trash => {}
             }
         }
 
         match target {
-            TabLocation::ThisPc => {
+            TabLocation::ThisPc | TabLocation::Trash => {
                 self.service.cancel();
                 self.pending_gen = 0;
                 self.loading = false;
@@ -619,8 +692,46 @@ impl TabState {
         } else {
             self.filtered_entries = filter_entries(&self.model.entries, &self.filter_text);
         }
+        self.apply_pinned_top();
         self.tree.invalidate();
         self.recompute_counts();
+    }
+
+    /// Moves `pinned_top_entry` (if set) to index 0 in the active entry lists so a newly created
+    /// folder stays at the top while being named regardless of sort order or filter.
+    pub fn apply_pinned_top(&mut self) {
+        let Some(ref pin) = self.pinned_top_entry else {
+            return;
+        };
+        if let Some(pos) = self.model.entries.iter().position(|e| e.name.as_ref() == pin.as_ref())
+            && pos > 0
+        {
+            let entries = Arc::make_mut(&mut self.model.entries);
+            let item = entries.remove(pos);
+            entries.insert(0, item);
+        }
+        let top_entry = self
+            .model
+            .entries
+            .first()
+            .filter(|e| e.name.as_ref() == pin.as_ref())
+            .cloned();
+        if let Some(ref mut filtered) = self.filtered_entries {
+            pin_entry_to_top(filtered, pin, top_entry.as_ref());
+        }
+        if let Some(ref mut rec) = self.recursive_entries {
+            pin_entry_to_top(rec, pin, top_entry.as_ref());
+        }
+    }
+
+    /// Scrolls both list and icon-grid views to the top immediately.
+    pub fn scroll_to_top(&mut self) {
+        self.scroll_anim.snap(0.0);
+        self.scroll_target_y = 0.0;
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        let base = self.list_scroll.0.borrow().base_handle.clone();
+        base.set_offset(point(px(0.0), px(0.0)));
+        self.grid_scroll.set_offset(point(px(0.0), px(0.0)));
     }
 
     /// Recomputes cached directory/file totals for O(1) status bar queries.
@@ -690,6 +801,7 @@ impl TabState {
     pub fn title(&self) -> String {
         match &self.location {
             TabLocation::ThisPc => "此电脑".to_owned(),
+            TabLocation::Trash => "回收站".to_owned(),
             TabLocation::Folder(path) => path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -701,11 +813,15 @@ impl TabState {
     /// Clickable breadcrumb segments from `此电脑` along the retained branch trail, plus `active_index`.
     pub fn breadcrumbs(&self) -> (Vec<(String, TabLocation)>, usize) {
         let mut crumbs = vec![("此电脑".to_owned(), TabLocation::ThisPc)];
+        if matches!(self.location, TabLocation::Trash) {
+            crumbs.push(("回收站".to_owned(), TabLocation::Trash));
+            return (crumbs, 1);
+        }
         let display_path: Option<&PathBuf> = match (&self.location, &self.trail_path) {
             (TabLocation::ThisPc, Some(tp)) => Some(tp),
             (TabLocation::Folder(cur), Some(tp)) if tp.starts_with(cur) => Some(tp),
             (TabLocation::Folder(cur), _) => Some(cur),
-            (TabLocation::ThisPc, None) => None,
+            (TabLocation::ThisPc, None) | (TabLocation::Trash, _) => None,
         };
         let Some(path) = display_path else {
             return (crumbs, 0);
@@ -787,10 +903,16 @@ pub struct PaneState {
     pub editing_path: bool,
     /// Whether the bottom-right view/zoom popup is open.
     pub view_menu_open: bool,
-    /// Bidirectional animation track for the bottom-right view/zoom popup.
-    pub view_popup_anim: AnimTrack,
-    /// Bidirectional animation track for the breadcrumb bar's `⋮` folder menu.
-    pub folder_menu_anim: AnimTrack,
+    /// Interruptible spring (`1.0/680`) for the bottom-right view/zoom popup Container Transform.
+    pub view_popup_anim: SpringState,
+    /// Interruptible spring (`1.0/680`) for the breadcrumb bar's `⋮` folder menu Container Transform.
+    pub folder_menu_anim: SpringState,
+    /// Measured window-space bounds of this pane root (for pane-local popover origins).
+    pub pane_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Measured window-space bounds of the `⋮` folder menu trigger button.
+    pub more_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Measured window-space bounds of the bottom-right view/zoom trigger capsule.
+    pub view_btn_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Entrance animation track when this pane is newly split into the layout.
     pub enter_anim: AnimTrack,
     /// Entrance offset `(dx, dy)` in pixels for newly split panes.
@@ -799,8 +921,24 @@ pub struct PaneState {
     pub tab_bounds: Rc<RefCell<HashMap<TabId, Bounds<Pixels>>>>,
     /// Measured left edge of the tab strip container.
     pub tab_strip_left: Rc<Cell<f32>>,
+    /// Horizontal scroll handle for the per-pane tab strip.
+    pub tab_scroll: ScrollHandle,
+    /// Smooth horizontal scroll animation track for the per-pane tab strip.
+    pub tab_scroll_anim: AnimTrack,
+    /// Target X scroll offset (`<= 0.0`) for `tab_scroll_anim`.
+    pub tab_scroll_target: f32,
+    /// Pending flag to scroll the tab strip to the rightmost tab after layout (e.g. new tab).
+    pub tab_scroll_to_end: Rc<Cell<bool>>,
     /// Measured bounds of breadcrumb segments for adaptive double-click path popup anchoring.
     pub crumb_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
+    /// Horizontal scroll handle for the breadcrumb address bar.
+    pub crumbs_scroll: ScrollHandle,
+    /// Smooth horizontal scroll animation track for the breadcrumb address bar.
+    pub crumbs_scroll_anim: AnimTrack,
+    /// Target X scroll offset (`<= 0.0`) for `crumbs_scroll_anim`.
+    pub crumbs_scroll_target: f32,
+    /// Pending flag to scroll the breadcrumb bar to the rightmost (active) segment after layout.
+    pub crumbs_scroll_to_end: Rc<Cell<bool>>,
     /// Measured inner width of the Details header container for responsive column scaling.
     pub details_width: Rc<Cell<f32>>,
     /// Animated X offset of the active tab's shared sliding pill.
@@ -850,6 +988,18 @@ impl PaneState {
     }
 }
 
+/// Moves `pin` to index 0 of `entries`, or prepends `fallback` if `pin` is absent.
+fn pin_entry_to_top(entries: &mut Vec<Entry>, pin: &str, fallback: Option<&Entry>) {
+    if let Some(pos) = entries.iter().position(|e| e.name.as_ref() == pin) {
+        if pos > 0 {
+            let item = entries.remove(pos);
+            entries.insert(0, item);
+        }
+    } else if let Some(entry) = fallback {
+        entries.insert(0, entry.clone());
+    }
+}
+
 /// Scales right-side Details columns proportionally when a pane is narrow so `名称` retains readable width.
 pub fn compute_effective_details_cols(
     measured_inner_w: f32,
@@ -883,7 +1033,38 @@ pub fn compute_effective_details_cols(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_effective_details_cols;
+    use arke_core::{Entry, EntryKind};
+
+    use super::{compute_effective_details_cols, pin_entry_to_top};
+
+    fn make_dir(name: &str) -> Entry {
+        Entry::new(name, EntryKind::Dir, 0, None, 0x10)
+    }
+
+    #[test]
+    fn pin_entry_moves_later_entry_to_front() {
+        let mut entries = vec![make_dir("a"), make_dir("b"), make_dir("新建文件夹")];
+        pin_entry_to_top(&mut entries, "新建文件夹", None);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_ref()).collect();
+        assert_eq!(names, ["新建文件夹", "a", "b"]);
+    }
+
+    #[test]
+    fn pin_entry_leaves_front_entry_unchanged() {
+        let mut entries = vec![make_dir("新建文件夹"), make_dir("a"), make_dir("b")];
+        pin_entry_to_top(&mut entries, "新建文件夹", None);
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_ref()).collect();
+        assert_eq!(names, ["新建文件夹", "a", "b"]);
+    }
+
+    #[test]
+    fn pin_entry_prepends_fallback_when_absent() {
+        let mut entries = vec![make_dir("a"), make_dir("b")];
+        let fallback = make_dir("新建文件夹");
+        pin_entry_to_top(&mut entries, "新建文件夹", Some(&fallback));
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_ref()).collect();
+        assert_eq!(names, ["新建文件夹", "a", "b"]);
+    }
 
     #[test]
     fn unmeasured_width_keeps_raw_columns() {

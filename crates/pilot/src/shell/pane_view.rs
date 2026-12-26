@@ -24,8 +24,9 @@ use crate::pane::{DriveSortColumn, TabLocation, ViewMode};
 use crate::sys;
 use crate::theme::{blend, state_hover, state_pressed, with_alpha};
 use crate::widgets::{
-    DrawerDirection, drawer_shell, hover_outline_bg, m3_drive_bar, m3_file_icon, m3_icon_button,
-    m3_keycap, m3_slider, r,
+    PopoverTransformSpec, bounds_to_local_rect, bounds_to_rect, hover_outline_bg, m3_drive_bar,
+    m3_file_icon, m3_icon_button, m3_keycap, m3_slider, place_popover_y, popover_transform_shell,
+    r, record_bounds_cell,
 };
 
 impl PilotShell {
@@ -54,19 +55,21 @@ impl PilotShell {
         };
 
         let is_this_pc = matches!(tab.location, TabLocation::ThisPc);
+        let is_trash = matches!(tab.location, TabLocation::Trash);
         let can_back = tab.history.can_go_back();
         let can_fwd = tab.history.can_go_forward();
         let can_up = !is_this_pc;
         let is_bookmarked = match &tab.location {
             TabLocation::Folder(p) => self.config.bookmarks.contains(p),
-            TabLocation::ThisPc => false,
+            TabLocation::ThisPc | TabLocation::Trash => false,
         };
 
         let drop_folder_ext = match &tab.location {
             TabLocation::Folder(p) => Some(p.clone()),
-            TabLocation::ThisPc => None,
+            TabLocation::ThisPc | TabLocation::Trash => None,
         };
         let drop_folder_int = drop_folder_ext.clone();
+        let drop_folder_check = drop_folder_ext.clone();
         let drop_border = self.scheme.primary;
 
         let mut root = div()
@@ -84,9 +87,22 @@ impl PilotShell {
             .flex()
             .flex_col()
             .bg(self.scheme.surface)
+            .border_2()
+            .border_color(with_alpha(self.scheme.surface, 0.0))
+            .when_some(drop_folder_check, |d, dest_check| {
+                d.can_drop(move |any, _, _| {
+                    if let Some(p) = any.downcast_ref::<DragFilesPayload>() {
+                        super::can_drop_paths_into_dir(&p.paths(), &dest_check)
+                    } else if let Some(p) = any.downcast_ref::<gpui::ExternalPaths>() {
+                        super::can_drop_paths_into_dir(p.paths(), &dest_check)
+                    } else {
+                        true
+                    }
+                })
+            })
             .when_some(drop_folder_ext, |d, dest| {
                 d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
-                    s.border_2().border_color(drop_border)
+                    s.border_color(drop_border)
                 })
                 .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
                     this.drop_files_into_dir(
@@ -99,11 +115,11 @@ impl PilotShell {
             })
             .when_some(drop_folder_int, |d, dest| {
                 d.drag_over::<DragFilesPayload>(move |s, _, _, _| {
-                    s.border_2().border_color(drop_border)
+                    s.border_color(drop_border)
                 })
                 .on_drop(cx.listener(move |this, payload: &DragFilesPayload, window, cx| {
                     this.drop_files_into_dir(
-                        payload.paths.clone(),
+                        payload.paths(),
                         dest.clone(),
                         !window.modifiers().control,
                         cx,
@@ -173,14 +189,17 @@ impl PilotShell {
         // Main content area
         let content_el = if is_this_pc {
             self.render_this_pc(pane_id, cx)
+        } else if is_trash {
+            self.render_trash_view(pane_id, cx)
         } else if let Some(err) = &tab.error {
             self.render_error_state(err.clone())
         } else if tab.loading && tab.model.entries.is_empty() {
             self.render_loading_state(&tab.location)
         } else {
             match tab.view_mode {
-                ViewMode::Details | ViewMode::Tree => self.render_details_or_tree(pane_id, cx),
-                ViewMode::List => self.render_compact_list(pane_id, cx),
+                ViewMode::Details | ViewMode::Tree | ViewMode::List => {
+                    self.render_details_or_tree(pane_id, cx)
+                }
                 ViewMode::MediumIcons | ViewMode::LargeIcons | ViewMode::ExtraLargeIcons => {
                     self.render_icon_grid(pane_id, cx)
                 }
@@ -210,7 +229,10 @@ impl PilotShell {
                 }),
         );
 
-        // Phone-style pop-in / retract overlays
+        // Record pane bounds for pane-local popover origins.
+        root = root.child(record_bounds_cell(pane.pane_bounds.clone()));
+
+        // Popover Container Transform overlays
         if pane.view_popup_anim.is_visible() {
             root = root.child(self.render_view_popup(pane_id, cx));
         }
@@ -260,22 +282,31 @@ impl PilotShell {
             let (crumbs, active_ix) = tab.breadcrumbs();
             let last_ix = crumbs.len().saturating_sub(1);
             let trail_hov = blend(scheme.surface_container_low, scheme.primary, 0.22);
-            let mut bar = div()
-                .id(("crumbs-bar", pane_id.0))
-                .flex_1()
-                .h(px(32.0))
+            let crumbs_scroll = pane.crumbs_scroll.clone();
+            let crumbs_scroll_auto = pane.crumbs_scroll.clone();
+            let auto_end = std::rc::Rc::clone(&pane.crumbs_scroll_to_end);
+            let scroll_x = f32::from(crumbs_scroll.offset().x);
+            let max_x = f32::from(crumbs_scroll.max_offset().x).max(0.0);
+            let show_left_fade = scroll_x < -1.0;
+            let show_right_fade = -scroll_x < max_x - 1.0;
+            let fade_solid = scheme.surface_container_low;
+            let fade_clear = with_alpha(fade_solid, 0.0);
+
+            let mut scroll_row = div()
+                .id(("crumbs-scroll", pane_id.0))
+                .size_full()
                 .px(px(6.0))
-                .rounded(r(999.0, round))
-                .bg(scheme.surface_container_low)
                 .flex()
                 .items_center()
                 .gap(px(2.0))
-                .overflow_hidden()
+                .overflow_x_scroll()
+                .track_scroll(&crumbs_scroll)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(p) = this.panes.get_mut(&pane_id) {
                         let s = match p.active().map(|t| &t.location) {
                             Some(TabLocation::Folder(path)) => path.to_string_lossy().into_owned(),
+                            Some(TabLocation::Trash) => "trash:/".to_owned(),
                             _ => String::new(),
                         };
                         p.editing_path = true;
@@ -309,6 +340,7 @@ impl PilotShell {
                 let loc_mid = loc.clone();
                 let tip_title = match &loc {
                     TabLocation::ThisPc => "此电脑".to_owned(),
+                    TabLocation::Trash => "回收站".to_owned(),
                     TabLocation::Folder(p) => p.to_string_lossy().into_owned(),
                 };
                 let tip = HoverTip {
@@ -322,16 +354,64 @@ impl PilotShell {
                 };
                 let cb_w = std::rc::Rc::clone(&pane.crumb_bounds);
                 let cb_r = std::rc::Rc::clone(&pane.crumb_bounds);
-                bar = bar.child(
+                let crumb_drop = match &loc {
+                    TabLocation::Folder(dir) => Some(dir.clone()),
+                    TabLocation::ThisPc | TabLocation::Trash => None,
+                };
+                scroll_row = scroll_row.child(
                     div()
                         .id(("crumb", (pane_id.0 << 12) | i as u64))
                         .relative()
+                        .flex_shrink_0()
                         .h(px(24.0))
                         .px(px(9.0))
                         .rounded(r(999.0, round))
                         .bg(bg)
+                        .border_1()
+                        .border_color(with_alpha(scheme.surface, 0.0))
                         .hover(move |s| s.bg(hov))
                         .cursor(CursorStyle::PointingHand)
+                        .when_some(crumb_drop, |d, dest| {
+                            let dest_check = dest.clone();
+                            let dest_int = dest.clone();
+                            let dest_ext = dest;
+                            d.can_drop(move |any, _, _| {
+                                if let Some(p) = any.downcast_ref::<DragFilesPayload>() {
+                                    super::can_drop_paths_into_dir(&p.paths(), &dest_check)
+                                } else if let Some(p) = any.downcast_ref::<gpui::ExternalPaths>() {
+                                    super::can_drop_paths_into_dir(p.paths(), &dest_check)
+                                } else {
+                                    true
+                                }
+                            })
+                            .drag_over::<DragFilesPayload>(move |s, _, _, _| {
+                                s.border_color(scheme.primary).bg(scheme.primary_container)
+                            })
+                            .on_drop(cx.listener(
+                                move |this, payload: &DragFilesPayload, window, cx| {
+                                    this.drop_files_into_dir(
+                                        payload.paths(),
+                                        dest_int.clone(),
+                                        !window.modifiers().control,
+                                        cx,
+                                    );
+                                },
+                            ))
+                            .drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                                s.border_color(scheme.primary).bg(scheme.primary_container)
+                            })
+                            .on_drop(cx.listener(
+                                move |this, paths: &gpui::ExternalPaths, window, cx| {
+                                    this.drop_files_into_dir(
+                                        paths.paths().to_vec(),
+                                        dest_ext.clone(),
+                                        window.modifiers().shift,
+                                        cx,
+                                    );
+                                },
+                            ))
+                        })
+                        .whitespace_nowrap()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -372,12 +452,21 @@ impl PilotShell {
                             if ev.click_count() >= 2
                                 && let TabLocation::Folder(dir) = &loc
                             {
-                                let anchor = cb_r.borrow().get(&i).copied().map_or_else(
+                                let origin_bounds = cb_r.borrow().get(&i).copied();
+                                let anchor = origin_bounds.map_or_else(
                                     || gpui::point(ev.position().x - px(40.0), ev.position().y + px(14.0)),
                                     |b| gpui::point(b.left(), b.bottom() + px(6.0)),
                                 );
-                                this.open_path_popup(pane_id, dir.clone(), anchor, window, cx);
+                                this.open_path_popup(
+                                    pane_id,
+                                    dir.clone(),
+                                    anchor,
+                                    origin_bounds,
+                                    window,
+                                    cx,
+                                );
                             } else {
+                                this.dismiss_popups_and_blur(window, cx);
                                 this.navigate_pane(pane_id, loc.clone(), NavKind::New, cx);
                             }
                             cx.stop_propagation();
@@ -385,28 +474,129 @@ impl PilotShell {
                         .child(label),
                 );
                 if !is_last {
-                    bar = bar.child(
+                    scroll_row = scroll_row.child(
                         svg()
                             .path(Icon::ChevronRight.path())
                             .size(px(11.0))
+                            .flex_shrink_0()
                             .text_color(with_alpha(scheme.on_surface_variant, 0.6)),
                     );
                 }
             }
-            bar = bar.child(
-                div()
-                    .id(("crumbs-trail", pane_id.0))
-                    .flex_1()
-                    .min_w(px(18.0))
-                    .h(px(24.0))
-                    .rounded(r(999.0, round))
-                    .hover(move |s| s.bg(trail_hov))
-                    .cursor(CursorStyle::IBeam),
-            );
-            bar.into_any_element()
+            scroll_row = scroll_row
+                .child(
+                    div()
+                        .id(("crumbs-trail", pane_id.0))
+                        .flex_1()
+                        .min_w(px(18.0))
+                        .h(px(24.0))
+                        .rounded(r(999.0, round))
+                        .hover(move |s| s.bg(trail_hov))
+                        .cursor(CursorStyle::IBeam),
+                )
+                .child(
+                    gpui::canvas(
+                        move |_, _, _| (),
+                        move |_, (), window, _| {
+                            if auto_end.get() {
+                                let max_x = f32::from(crumbs_scroll_auto.max_offset().x).max(0.0);
+                                let cur_w = f32::from(crumbs_scroll_auto.bounds().size.width);
+                                if cur_w > 0.0 || max_x > 0.5 {
+                                    crumbs_scroll_auto.set_offset(gpui::point(px(-max_x), px(0.0)));
+                                    auto_end.set(false);
+                                    if max_x > 0.5 {
+                                        window.refresh();
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
+                );
+
+            div()
+                .id(("crumbs-bar", pane_id.0))
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h(px(32.0))
+                .rounded(r(999.0, round))
+                .bg(scheme.surface_container_low)
+                .overflow_hidden()
+                .child(scroll_row)
+                .when(show_left_fade, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(22.0))
+                            .bg(gpui::linear_gradient(
+                                90.0,
+                                gpui::linear_color_stop(fade_solid, 0.0),
+                                gpui::linear_color_stop(fade_clear, 1.0),
+                            )),
+                    )
+                })
+                .when(show_right_fade, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .bottom_0()
+                            .w(px(22.0))
+                            .bg(gpui::linear_gradient(
+                                270.0,
+                                gpui::linear_color_stop(fade_solid, 0.0),
+                                gpui::linear_color_stop(fade_clear, 1.0),
+                            )),
+                    )
+                })
+                .child(crate::widgets::capture_scroll_overlay(cx.listener(
+                    move |this, ev: &gpui::ScrollEvent, _, cx| {
+                        let dx = match ev.delta {
+                            gpui::ScrollDelta::Lines(p) => {
+                                let v = if p.x.abs() > 0.001 { p.x } else { p.y };
+                                v * 56.0
+                            }
+                            gpui::ScrollDelta::Pixels(p) => {
+                                let px_x = f32::from(p.x);
+                                let px_y = f32::from(p.y);
+                                if px_x.abs() > 0.5 { px_x } else { px_y }
+                            }
+                        };
+                        if let Some(p) = this.panes.get_mut(&pane_id) {
+                            p.crumbs_scroll_to_end.set(false);
+                            let max_x = f32::from(p.crumbs_scroll.max_offset().x).max(0.0);
+                            if max_x <= 0.5 {
+                                return;
+                            }
+                            let cur_x = f32::from(p.crumbs_scroll.offset().x);
+                            let start = if p.crumbs_scroll_anim.is_running() {
+                                p.crumbs_scroll_target
+                            } else {
+                                cur_x
+                            };
+                            let next = (start + dx).clamp(-max_x, 0.0);
+                            p.crumbs_scroll_target = next;
+                            p.crumbs_scroll_anim = AnimTrack::from_to(
+                                cur_x,
+                                next,
+                                200,
+                                CurveKind::EmphasizedDecelerate,
+                            );
+                            cx.notify();
+                        }
+                    },
+                )))
+                .into_any_element()
         } else {
             let text = match &tab.location {
                 TabLocation::ThisPc => "此电脑".to_owned(),
+                TabLocation::Trash => "trash:/".to_owned(),
                 TabLocation::Folder(p) => p.to_string_lossy().into_owned(),
             };
             div()
@@ -426,6 +616,7 @@ impl PilotShell {
                     if let Some(p) = this.panes.get_mut(&pane_id) {
                         let s = match p.active().map(|t| &t.location) {
                             Some(TabLocation::Folder(path)) => path.to_string_lossy().into_owned(),
+                            Some(TabLocation::Trash) => "trash:/".to_owned(),
                             _ => String::new(),
                         };
                         p.editing_path = true;
@@ -503,6 +694,7 @@ impl PilotShell {
                         .and_then(|p| p.active())
                         .and_then(|t| match &t.location {
                             TabLocation::ThisPc => None,
+                            TabLocation::Trash => Some(TabLocation::ThisPc),
                             TabLocation::Folder(p) => {
                                 Some(p.parent().map_or(TabLocation::ThisPc, |par| {
                                     TabLocation::Folder(par.to_path_buf())
@@ -546,7 +738,7 @@ impl PilotShell {
                         .and_then(|p| p.active())
                         .and_then(|t| match &t.location {
                             TabLocation::Folder(p) => Some(p.clone()),
-                            TabLocation::ThisPc => None,
+                            TabLocation::ThisPc | TabLocation::Trash => None,
                         });
                     if let Some(p) = path {
                         this.config.toggle_bookmark(p);
@@ -560,7 +752,9 @@ impl PilotShell {
             // Rightmost `⋮` folder settings menu button (matches File Pilot screenshot #9)
             .child(
                 div()
+                    .relative()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(record_bounds_cell(pane.more_btn_bounds.clone()))
                     .child(m3_icon_button(
                         ("nav-more", pane_id.0),
                         Icon::More,
@@ -832,6 +1026,425 @@ impl PilotShell {
             .into_any_element()
     }
 
+    fn render_trash_view(&self, pane_id: PaneId, cx: &mut Context<Self>) -> AnyElement {
+        let round = self.config.round_corners;
+        let scheme = self.scheme;
+        let alt = self.config.alternating_rows;
+        let query = self
+            .panes
+            .get(&pane_id)
+            .and_then(|p| p.active())
+            .map(|t| t.filter_text.trim().to_lowercase())
+            .unwrap_or_default();
+
+        let filtered: Vec<crate::sys::TrashItem> = self
+            .trash_items
+            .iter()
+            .filter(|it| {
+                if query.is_empty() {
+                    return true;
+                }
+                it.name.to_lowercase().contains(&query)
+                    || it.orig_path
+                        .as_ref()
+                        .is_some_and(|p| p.to_string_lossy().to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+
+        let selected_items: Vec<crate::sys::TrashItem> = filtered
+            .iter()
+            .filter(|it| self.trash_selected.contains(&it.trashed_path))
+            .cloned()
+            .collect();
+        let has_sel = !selected_items.is_empty();
+        let has_any = !self.trash_items.is_empty();
+
+        let summary = if self.trash_loading && self.trash_items.is_empty() {
+            "正在扫描各分区回收站...".to_owned()
+        } else if self.trash_items.is_empty() {
+            "回收站是空的".to_owned()
+        } else if query.is_empty() {
+            format!("回收站 · 共 {} 项", self.trash_items.len())
+        } else {
+            format!(
+                "回收站 · 匹配 {} / {} 项",
+                filtered.len(),
+                self.trash_items.len()
+            )
+        };
+
+        let sel_for_restore = selected_items.clone();
+        let sel_for_delete = selected_items;
+
+        let toolbar = div()
+            .w_full()
+            .px(px(14.0))
+            .py(px(8.0))
+            .bg(scheme.surface_container_lowest)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(scheme.on_surface)
+                    .child(summary),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(has_sel, |d| {
+                        d.child(crate::widgets::m3_pill_button(
+                            ("trash-restore-sel", pane_id.0),
+                            "还原选中",
+                            Some(Icon::Restore),
+                            true,
+                            round,
+                            &scheme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.restore_trash_items(sel_for_restore.clone(), cx);
+                            }),
+                        ))
+                        .child(crate::widgets::m3_pill_button(
+                            ("trash-delete-sel", pane_id.0),
+                            "永久删除",
+                            Some(Icon::Close),
+                            false,
+                            round,
+                            &scheme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.delete_trash_items(sel_for_delete.clone(), cx);
+                            }),
+                        ))
+                    })
+                    .when(has_any, |d| {
+                        d.child(crate::widgets::m3_pill_button(
+                            ("trash-empty-all", pane_id.0),
+                            "清空回收站",
+                            Some(Icon::Trash),
+                            false,
+                            round,
+                            &scheme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.empty_trash_all(cx);
+                            }),
+                        ))
+                    })
+                    .child(crate::widgets::m3_pill_button(
+                        ("trash-refresh", pane_id.0),
+                        "刷新",
+                        Some(Icon::Refresh),
+                        false,
+                        round,
+                        &scheme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.refresh_trash(cx);
+                        }),
+                    )),
+            );
+
+        let header = div()
+            .w_full()
+            .h(px(34.0))
+            .px(px(14.0))
+            .bg(scheme.surface_container_low)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(12.0))
+            .text_color(scheme.on_surface_variant)
+            .child(div().w(px(240.0)).flex_shrink_0().child("名称"))
+            .child(div().flex_1().min_w_0().child("原路径"))
+            .child(div().w(px(146.0)).flex_shrink_0().child("删除时间"))
+            .child(div().w(px(82.0)).flex_shrink_0().child("大小"))
+            .child(div().w(px(110.0)).flex_shrink_0().child("操作"));
+
+        let list_len = filtered.len();
+        let filtered_rc = std::rc::Rc::new(filtered);
+        let list_el = if self.trash_loading && self.trash_items.is_empty() {
+            self.render_loading_state(&TabLocation::Trash)
+        } else if list_len == 0 {
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.0))
+                .child(
+                    svg()
+                        .path(Icon::Trash.path())
+                        .size(px(36.0))
+                        .text_color(with_alpha(scheme.on_surface_variant, 0.55)),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(scheme.on_surface_variant)
+                        .child("回收站里没有匹配项目"),
+                )
+                .into_any_element()
+        } else {
+            let view = cx.entity();
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .px(px(6.0))
+                .pt(px(4.0))
+                .pb(px(46.0))
+                .child(
+                    uniform_list(
+                        ("trash-list", pane_id.0),
+                        list_len,
+                        move |range: Range<usize>, _window, cx| {
+                            let items_ref = std::rc::Rc::clone(&filtered_rc);
+                            let mut out = Vec::with_capacity(range.len());
+                            view.update(cx, |this, cx| {
+                                let hov_bg = hover_outline_bg(&scheme);
+                                let sel_hov_bg = state_hover(
+                                    scheme.primary_container,
+                                    scheme.on_primary_container,
+                                );
+                                let btn_hov = state_hover(
+                                    scheme.surface_container_high,
+                                    scheme.on_surface,
+                                );
+                                for idx in range {
+                                    let Some(item) = items_ref.get(idx) else {
+                                        continue;
+                                    };
+                                    let is_sel =
+                                        this.trash_selected.contains(&item.trashed_path);
+                                    let base = if is_sel {
+                                        scheme.primary_container
+                                    } else if alt && idx % 2 == 1 {
+                                        scheme.row_alt
+                                    } else {
+                                        scheme.surface
+                                    };
+                                    let fg = if is_sel {
+                                        scheme.on_primary_container
+                                    } else {
+                                        scheme.on_surface
+                                    };
+                                    let fg_muted = if is_sel {
+                                        scheme.on_primary_container
+                                    } else {
+                                        scheme.on_surface_variant
+                                    };
+                                    let orig_parent = item
+                                        .orig_path
+                                        .as_ref()
+                                        .and_then(|p| p.parent())
+                                        .map(|p| p.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| "未知原路径".to_owned());
+                                    let size_text = if item.is_dir {
+                                        "—".to_owned()
+                                    } else {
+                                        format_size(item.size_bytes)
+                                    };
+                                    let dt_text = if item.deleted_at.is_empty() {
+                                        "—".to_owned()
+                                    } else {
+                                        item.deleted_at.clone()
+                                    };
+
+                                    let sel_key = item.trashed_path.clone();
+                                    let item_restore = item.clone();
+                                    let item_delete = item.clone();
+
+                                    let icon_el = if item.is_dir {
+                                        svg()
+                                            .path(Icon::Folder.path())
+                                            .size(px(17.0))
+                                            .text_color(scheme.primary)
+                                            .into_any_element()
+                                    } else {
+                                        svg()
+                                            .path(Icon::PageLine.path())
+                                            .size(px(16.0))
+                                            .text_color(fg_muted)
+                                            .into_any_element()
+                                    };
+
+                                    let mut row = div()
+                                        .id(("trash-row", (pane_id.0 << 20) | idx as u64))
+                                        .w_full()
+                                        .h(px(36.0))
+                                        .px(px(8.0))
+                                        .rounded(r(9.0, round))
+                                        .bg(base);
+                                    if is_sel {
+                                        row = row.hover(move |s| s.bg(sel_hov_bg));
+                                    } else {
+                                        row = row
+                                            .border_1()
+                                            .border_color(with_alpha(scheme.surface, 0.0))
+                                            .hover(move |s| s.bg(hov_bg).border_color(scheme.primary));
+                                    }
+                                    out.push(
+                                        row.cursor(CursorStyle::PointingHand)
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(cx.listener(
+                                                move |this, ev: &gpui::ClickEvent, _, cx| {
+                                                    this.active_pane = pane_id;
+                                                    if ev.modifiers().control {
+                                                        if !this.trash_selected.remove(&sel_key) {
+                                                            this.trash_selected
+                                                                .insert(sel_key.clone());
+                                                        }
+                                                    } else {
+                                                        this.trash_selected.clear();
+                                                        this.trash_selected.insert(sel_key.clone());
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .text_size(px(this.config.font_size))
+                                            .child(
+                                                div()
+                                                    .w(px(240.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .overflow_hidden()
+                                                    .child(icon_el)
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .text_color(fg)
+                                                            .child(item.name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_size(px(12.0))
+                                                    .text_color(fg_muted)
+                                                    .child(orig_parent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(146.0))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(12.0))
+                                                    .text_color(fg_muted)
+                                                    .child(dt_text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(82.0))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(12.0))
+                                                    .text_color(fg_muted)
+                                                    .child(size_text),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(110.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .id((
+                                                                "tr-res",
+                                                                (pane_id.0 << 20) | idx as u64,
+                                                            ))
+                                                            .px(px(8.0))
+                                                            .py(px(3.0))
+                                                            .rounded(r(999.0, round))
+                                                            .bg(scheme.secondary_container)
+                                                            .hover(move |s| s.bg(btn_hov))
+                                                            .text_size(px(11.5))
+                                                            .text_color(
+                                                                scheme.on_secondary_container,
+                                                            )
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.restore_trash_items(
+                                                                        vec![item_restore.clone()],
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("还原"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id((
+                                                                "tr-del",
+                                                                (pane_id.0 << 20) | idx as u64,
+                                                            ))
+                                                            .px(px(8.0))
+                                                            .py(px(3.0))
+                                                            .rounded(r(999.0, round))
+                                                            .bg(scheme.surface_container_high)
+                                                            .hover(move |s| s.bg(btn_hov))
+                                                            .text_size(px(11.5))
+                                                            .text_color(scheme.error)
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.delete_trash_items(
+                                                                        vec![item_delete.clone()],
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("删除"),
+                                                    ),
+                                            )
+                                            .into_any_element(),
+                                    );
+                                }
+                            });
+                            out
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(toolbar)
+            .child(header)
+            .child(list_el)
+            .into_any_element()
+    }
+
     fn render_details_or_tree(&self, pane_id: PaneId, cx: &mut Context<Self>) -> AnyElement {
         let Some(pane) = self.panes.get(&pane_id) else {
             return div().into_any_element();
@@ -842,6 +1455,7 @@ impl PilotShell {
         let scheme = self.scheme;
         let round = self.config.round_corners;
         let sort = tab.sort;
+        tab.item_bounds.borrow_mut().clear();
         let (eff_type, eff_mod, eff_created, eff_size, col_scale) = pane.effective_details_cols();
         let col_px = if col_scale < 0.75 { 4.0 } else { 8.0 };
 
@@ -986,7 +1600,7 @@ impl PilotShell {
         let scroll_handle = tab.list_scroll.clone();
         let empty_dir = match &tab.location {
             TabLocation::Folder(p) => Some(p.clone()),
-            TabLocation::ThisPc => None,
+            TabLocation::ThisPc | TabLocation::Trash => None,
         };
         let empty_dir_ctx = empty_dir;
 
@@ -1027,17 +1641,15 @@ impl PilotShell {
                     .px(px(6.0))
                     .flex()
                     .flex_col()
-                    // Click empty area clears selection and blurs inputs
+                    // Click empty area clears selection, blurs inputs, and starts marquee box selection
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            if let Some(p) = this.panes.get_mut(&pane_id)
-                                && let Some(t) = p.active_mut()
-                            {
-                                t.selected.clear();
-                                t.cursor = None;
-                            }
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            this.active_pane = pane_id;
                             this.dismiss_popups_and_blur(window, cx);
+                            let additive = ev.modifiers.control || ev.modifiers.shift;
+                            this.start_marquee(pane_id, ev.position, additive, cx);
+                            cx.stop_propagation();
                         }),
                     )
                     .on_mouse_down(
@@ -1072,6 +1684,7 @@ impl PilotShell {
                     )
                     .child(crate::widgets::capture_scroll_overlay(cx.listener(
                         move |this, ev: &gpui::ScrollEvent, _, cx| {
+                            this.stop_all_video_hover();
                             let dy = match ev.delta {
                                 gpui::ScrollDelta::Lines(p) => p.y * 44.0,
                                 gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
@@ -1155,6 +1768,7 @@ impl PilotShell {
         let rec_mode = tab.filter_subfolders && !tab.filter_text.trim().is_empty();
         let (eff_type, eff_mod, eff_created, eff_size, col_scale) = pane.effective_details_cols();
         let col_px = if col_scale < 0.75 { 4.0 } else { 8.0 };
+        let item_bounds_map = std::rc::Rc::clone(&tab.item_bounds);
 
         let mut out = Vec::with_capacity(range.len());
         for idx in range {
@@ -1194,26 +1808,43 @@ impl PilotShell {
                 if show_ext || entry.is_dir_like() {
                     leaf.to_owned()
                 } else {
-                    leaf.rsplit_once('.')
-                        .map_or_else(|| leaf.to_owned(), |(stem, _)| stem.to_owned())
+                    arke_core::path::split_hidden_extension(leaf).0.to_owned()
                 }
             };
 
             let rel_name = Arc::clone(&entry.name);
-            let rel_for_click = Arc::clone(&entry.name);
+            let rel_for_bounds = Arc::clone(&entry.name);
+            let rel_for_right = Arc::clone(&entry.name);
+            let item_bounds_row = std::rc::Rc::clone(&item_bounds_map);
             let target_path = root_path.join(entry.name.as_ref());
             let path_for_ctx = target_path.clone();
+            let thumb_row_path = target_path.clone();
             let name_for_ctx = display_name.clone();
             let is_dir = entry.is_dir_like();
-            let drag_paths: Vec<std::path::PathBuf> = if is_selected && tab.selected.len() > 1 {
-                tab.selected
-                    .iter()
-                    .map(|rel| root_path.join(rel.as_ref()))
-                    .collect()
-            } else {
-                vec![target_path.clone()]
-            };
+            let drag_kind = file_kind(entry);
+            let is_video_row = !is_dir && matches!(drag_kind, FileKind::Video);
+            let is_renaming = self
+                .renaming
+                .as_ref()
+                .is_some_and(|r| r.pane_id == pane_id && r.rel_name == entry.name);
+            let drag_entries: Vec<(std::path::PathBuf, bool)> =
+                if is_selected && tab.selected.len() > 1 {
+                    let dir_map: std::collections::HashMap<&str, bool> = entries
+                        .iter()
+                        .map(|e| (e.name.as_ref(), e.is_dir_like()))
+                        .collect();
+                    tab.selected
+                        .iter()
+                        .map(|rel| {
+                            let is_d = dir_map.get(rel.as_ref()).copied().unwrap_or(false);
+                            (root_path.join(rel.as_ref()), is_d)
+                        })
+                        .collect()
+                } else {
+                    vec![(target_path.clone(), is_dir)]
+                };
             let drag_label: gpui::SharedString = display_name.clone().into();
+            let drop_dir_check = is_dir.then(|| target_path.clone());
             let drop_dir_int = is_dir.then(|| target_path.clone());
             let drop_dir_ext = is_dir.then(|| target_path.clone());
 
@@ -1231,7 +1862,10 @@ impl PilotShell {
                 .bg(bg);
 
             if is_selected {
-                row = row.hover(move |s| s.bg(sel_hov_bg));
+                row = row
+                    .border_1()
+                    .border_color(with_alpha(scheme.surface, 0.0))
+                    .hover(move |s| s.bg(sel_hov_bg));
             } else {
                 row = row
                     .border_1()
@@ -1243,33 +1877,83 @@ impl PilotShell {
                     .hover(move |s| s.bg(hov_bg).border_color(scheme.primary));
             }
 
+            let shell_weak_row = cx.entity().downgrade();
             row = row
                 .cursor(CursorStyle::PointingHand)
+                .when(is_video_row, |d| {
+                    let hover_path = thumb_row_path.clone();
+                    let leave_path = thumb_row_path.clone();
+                    d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.start_video_hover_preview(
+                                hover_path.clone(),
+                                true,
+                                pane_id,
+                                idx,
+                                cx,
+                            );
+                        } else {
+                            this.stop_video_hover_preview(&leave_path, cx);
+                        }
+                    }))
+                })
                 .when(is_anim_child, |d| d.top(px(-6.0 * (1.0 - tree_p))))
-                .on_drag(
-                    DragFilesPayload {
-                        paths: drag_paths,
-                        label: drag_label,
-                    },
-                    move |payload, _, _, cx| {
-                        cx.set_global(PendingFileDragOut {
-                            paths: payload.paths.clone(),
-                        });
-                        cx.new(|_| DragFilesGhost {
-                            label: payload.label.clone(),
-                            count: payload.paths.len(),
-                            scheme,
-                            round_corners: round,
-                        })
-                    },
-                )
+                .when(!is_renaming, |d| {
+                    d.on_drag(
+                        DragFilesPayload {
+                            entries: drag_entries,
+                            label: drag_label,
+                            kind: drag_kind,
+                            is_dir,
+                        },
+                        move |payload, grab, _, cx| {
+                            cx.set_global(PendingFileDragOut {
+                                paths: payload.paths(),
+                            });
+                            let _ = shell_weak_row.update(cx, |shell, cx| {
+                                shell.stop_all_video_hover();
+                                shell.hover_tip = None;
+                                cx.notify();
+                            });
+                            cx.new(|_| DragFilesGhost {
+                                label: payload.label.clone(),
+                                count: payload.entries.len(),
+                                is_dir: payload.is_dir,
+                                kind: payload.kind,
+                                grab,
+                                scheme,
+                                round_corners: round,
+                            })
+                        },
+                    )
+                    .external_drag_payload::<DragFilesPayload>(|payload, _, _| {
+                        if payload.entries.is_empty() {
+                            None
+                        } else {
+                            Some(gpui::ExternalDragPayload::Files(
+                                gpui::FileDragPaths::new(payload.entries.clone()),
+                            ))
+                        }
+                    })
+                })
+                .when_some(drop_dir_check, |d, dest_check| {
+                    d.can_drop(move |any, _, _| {
+                        if let Some(p) = any.downcast_ref::<DragFilesPayload>() {
+                            super::can_drop_paths_into_dir(&p.paths(), &dest_check)
+                        } else if let Some(p) = any.downcast_ref::<gpui::ExternalPaths>() {
+                            super::can_drop_paths_into_dir(p.paths(), &dest_check)
+                        } else {
+                            false
+                        }
+                    })
+                })
                 .when_some(drop_dir_int, |d, dest| {
                     d.drag_over::<DragFilesPayload>(move |s, _, _, _| {
-                        s.border_1().border_color(scheme.primary)
+                        s.border_color(scheme.primary).bg(sel_hov_bg)
                     })
                     .on_drop(cx.listener(move |this, payload: &DragFilesPayload, window, cx| {
                         this.drop_files_into_dir(
-                            payload.paths.clone(),
+                            payload.paths(),
                             dest.clone(),
                             !window.modifiers().control,
                             cx,
@@ -1278,7 +1962,7 @@ impl PilotShell {
                 })
                 .when_some(drop_dir_ext, |d, dest| {
                     d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
-                        s.border_1().border_color(scheme.primary)
+                        s.border_color(scheme.primary).bg(sel_hov_bg)
                     })
                     .on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
                         this.drop_files_into_dir(
@@ -1302,28 +1986,32 @@ impl PilotShell {
                                 cx,
                             );
                         } else {
-                            sys::open_file(target_path.clone());
+                            this.activate_file_entry(target_path.clone(), cx);
                         }
                         return;
                     }
-                    if let Some(p) = this.panes.get_mut(&pane_id)
-                        && let Some(t) = p.active_mut()
-                    {
-                        if !ev.modifiers().control {
-                            t.selected.clear();
-                        }
-                        if t.selected.contains(&rel_for_click) && ev.modifiers().control {
-                            t.selected.remove(&rel_for_click);
-                        } else {
-                            t.selected.insert(Arc::clone(&rel_for_click));
-                        }
-                        t.cursor = Some(idx);
-                        cx.notify();
-                    }
+                    this.select_entry_at(
+                        pane_id,
+                        idx,
+                        ev.modifiers().shift,
+                        ev.modifiers().control,
+                        cx,
+                    );
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.active_pane = pane_id;
+                        if let Some(p) = this.panes.get_mut(&pane_id)
+                            && let Some(t) = p.active_mut()
+                        {
+                            if !t.selected.contains(&rel_for_right) {
+                                t.selected.clear();
+                                t.selected.insert(Arc::clone(&rel_for_right));
+                                t.selection_anchor = Some(idx);
+                            }
+                            t.cursor = Some(idx);
+                        }
                         this.open_context_menu(
                             ev.position,
                             ContextMenuTarget::Entry {
@@ -1336,6 +2024,19 @@ impl PilotShell {
                         );
                         cx.stop_propagation();
                     }),
+                )
+                .child(
+                    gpui::canvas(
+                        move |bounds, _, _| {
+                            item_bounds_row
+                                .borrow_mut()
+                                .insert(idx, (Arc::clone(&rel_for_bounds), bounds));
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
                 )
                 .flex()
                 .items_center()
@@ -1360,6 +2061,8 @@ impl PilotShell {
                                         .id(("tree-chev", (pane_id.0 << 20) | idx as u64))
                                         .w(px(chev_box))
                                         .h(px(chev_box))
+                                        .flex_shrink_0()
+                                        .cursor(CursorStyle::PointingHand)
                                         .rounded(r(8.0, round))
                                         .flex()
                                         .items_center()
@@ -1393,41 +2096,58 @@ impl PilotShell {
                                         ),
                                 )
                             } else {
-                                d.child(div().w(px(chev_box)))
+                                d.child(div().w(px(chev_box)).flex_shrink_0())
                             }
                         })
-                        .child(m3_file_icon(entry, icon_px, &scheme))
-                        .child(
-                            if self
-                                .renaming
-                                .as_ref()
-                                .is_some_and(|r| r.pane_id == pane_id && r.rel_name == entry.name)
-                            {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(r(6.0, round))
-                                    .bg(scheme.surface_container_highest)
-                                    .border_1()
-                                    .border_color(scheme.primary)
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .child(self.rename_input.clone())
-                                    .into_any_element()
+                        .child({
+                            let has_thumb = !is_dir
+                                && (matches!(file_kind(entry), FileKind::Image | FileKind::Video)
+                                    || (cfg!(target_os = "linux")
+                                        && entry.extension().eq_ignore_ascii_case("desktop")));
+                            if has_thumb {
+                                match self.thumb_cache.get(&thumb_row_path) {
+                                    Some(Some(ri)) => img(ri.clone())
+                                        .w(px(icon_px))
+                                        .h(px(icon_px))
+                                        .object_fit(ObjectFit::Contain)
+                                        .rounded(r(4.0, round))
+                                        .flex_shrink_0()
+                                        .into_any_element(),
+                                    Some(None) => m3_file_icon(entry, icon_px, &scheme),
+                                    None => {
+                                        self.thumb_queue.borrow_mut().push(thumb_row_path);
+                                        m3_file_icon(entry, icon_px, &scheme)
+                                    }
+                                }
                             } else {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_color(fg)
-                                    .child(display_name)
-                                    .into_any_element()
-                            },
-                        ),
+                                m3_file_icon(entry, icon_px, &scheme)
+                            }
+                        })
+                        .child(if is_renaming {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(r(6.0, round))
+                                .bg(scheme.surface_container_highest)
+                                .border_1()
+                                .border_color(scheme.primary)
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .child(self.rename_input.clone())
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(fg)
+                                .child(display_name)
+                                .into_any_element()
+                        }),
                 )
                 .child(div().w(px(8.0)).flex_shrink_0())
                 .child(
@@ -1498,83 +2218,6 @@ impl PilotShell {
         out
     }
 
-    fn render_compact_list(&self, pane_id: PaneId, cx: &mut Context<Self>) -> AnyElement {
-        let Some(pane) = self.panes.get(&pane_id) else {
-            return div().into_any_element();
-        };
-        let Some(tab) = pane.active() else {
-            return div().into_any_element();
-        };
-        let len = tab.base_entries().len();
-        let scroll_handle = tab.list_scroll.clone();
-
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .px(px(8.0))
-            .flex()
-            .flex_col()
-            .child(
-                uniform_list(
-                    ("compact-list", pane_id.0),
-                    len,
-                    cx.processor(move |this, range: Range<usize>, _, cx| {
-                        this.render_rows_range(pane_id, range, cx)
-                    }),
-                )
-                .track_scroll(&scroll_handle)
-                .pt(px(18.0))
-                .pb(px(56.0))
-                .flex_1()
-                .w_full(),
-            )
-            .child(crate::widgets::capture_scroll_overlay(cx.listener(
-                move |this, ev: &gpui::ScrollEvent, _, cx| {
-                    let dy = match ev.delta {
-                        gpui::ScrollDelta::Lines(p) => p.y * 44.0,
-                        gpui::ScrollDelta::Pixels(p) => f32::from(p.y),
-                    };
-                    if ev.modifiers.control {
-                        if let Some(cur) = this
-                            .panes
-                            .get(&pane_id)
-                            .and_then(|p| p.active())
-                            .map(|t| t.zoom_pct)
-                        {
-                            let step: i16 = if dy > 0.0 { 4 } else { -4 };
-                            let next = (i16::from(cur) + step).clamp(5, 100) as u8;
-                            this.set_zoom_pct(pane_id, next, cx);
-                        }
-                        return;
-                    }
-                    if let Some(p) = this.panes.get_mut(&pane_id)
-                        && let Some(t) = p.active_mut()
-                    {
-                        let base = t.list_scroll.0.borrow().base_handle.clone();
-                        let max_y = f32::from(base.max_offset().y).max(0.0);
-                        let cur_y = f32::from(base.offset().y);
-                        let start = if t.scroll_anim.is_running() {
-                            t.scroll_target_y
-                        } else {
-                            cur_y
-                        };
-                        let next = (start + dy).clamp(-max_y, 0.0);
-                        t.scroll_target_y = next;
-                        t.scroll_anim = AnimTrack::from_to(
-                            cur_y,
-                            next,
-                            240,
-                            CurveKind::EmphasizedDecelerate,
-                        );
-                        cx.notify();
-                    }
-                },
-            )))
-            .into_any_element()
-    }
-
     fn render_icon_grid(&self, pane_id: PaneId, cx: &mut Context<Self>) -> AnyElement {
         let Some(pane) = self.panes.get(&pane_id) else {
             return div().into_any_element();
@@ -1596,14 +2239,25 @@ impl PilotShell {
         let hov_bg = hover_outline_bg(&scheme);
         let sel_hov_bg = state_hover(scheme.primary_container, scheme.on_primary_container);
         let rec_mode = tab.filter_subfolders && !tab.filter_text.trim().is_empty();
+        let grid_scroll = tab.grid_scroll.clone();
+        tab.item_bounds.borrow_mut().clear();
+        let item_bounds_map = std::rc::Rc::clone(&tab.item_bounds);
 
-        let tiles = tab
-            .base_entries()
+        let base_entries = tab.base_entries();
+        let grid_dir_map: Option<std::collections::HashMap<&str, bool>> =
+            (tab.selected.len() > 1).then(|| {
+                base_entries
+                    .iter()
+                    .map(|e| (e.name.as_ref(), e.is_dir_like()))
+                    .collect()
+            });
+        let tiles = base_entries
             .iter()
             .take(500)
             .enumerate()
             .map(|(idx, entry)| {
                 let is_sel = tab.selected.contains(&entry.name);
+                let is_cursor = tab.cursor == Some(idx);
                 let bg = if is_sel {
                     scheme.primary_container
                 } else {
@@ -1615,10 +2269,18 @@ impl PilotShell {
                     scheme.on_surface
                 };
                 let is_dir = entry.is_dir_like();
+                let drag_kind = file_kind(entry);
                 let target_path = root_path.join(entry.name.as_ref());
                 let thumb_path = target_path.clone();
+                let is_video_tile = !is_dir && matches!(drag_kind, FileKind::Video);
                 let path_ctx = target_path.clone();
-                let rel_name = Arc::clone(&entry.name);
+                let rel_for_bounds = Arc::clone(&entry.name);
+                let rel_for_right = Arc::clone(&entry.name);
+                let item_bounds_tile = std::rc::Rc::clone(&item_bounds_map);
+                let is_renaming = self
+                    .renaming
+                    .as_ref()
+                    .is_some_and(|r| r.pane_id == pane_id && r.rel_name == entry.name);
 
                 let name = if rec_mode {
                     entry.name.to_string()
@@ -1627,54 +2289,148 @@ impl PilotShell {
                 } else if show_ext || is_dir {
                     entry.name.to_string()
                 } else {
-                    entry
-                        .name
-                        .rsplit_once('.')
-                        .map_or_else(|| entry.name.to_string(), |(s, _)| s.to_owned())
+                    arke_core::path::split_hidden_extension(&entry.name)
+                        .0
+                        .to_owned()
                 };
                 let name_ctx = name.clone();
-                let drag_paths: Vec<std::path::PathBuf> = if is_sel && tab.selected.len() > 1 {
-                    tab.selected
-                        .iter()
-                        .map(|rel| root_path.join(rel.as_ref()))
-                        .collect()
-                } else {
-                    vec![target_path.clone()]
-                };
+                let drag_entries: Vec<(std::path::PathBuf, bool)> =
+                    if is_sel && let Some(dir_map) = &grid_dir_map {
+                        tab.selected
+                            .iter()
+                            .map(|rel| {
+                                let is_d = dir_map.get(rel.as_ref()).copied().unwrap_or(false);
+                                (root_path.join(rel.as_ref()), is_d)
+                            })
+                            .collect()
+                    } else {
+                        vec![(target_path.clone(), is_dir)]
+                    };
                 let drag_label: gpui::SharedString = name.clone().into();
+                let drop_dir_check = is_dir.then(|| target_path.clone());
+                let drop_dir_int = is_dir.then(|| target_path.clone());
+                let drop_dir_ext = is_dir.then(|| target_path.clone());
+                let shell_weak_tile = cx.entity().downgrade();
 
                 let mut tile = div()
                     .id(("grid-tile", (pane_id.0 << 20) | idx as u64))
+                    .relative()
                     .w(px(tile_w))
                     .p(px(8.0))
                     .rounded(r(14.0, round))
                     .bg(bg);
                 if is_sel {
-                    tile = tile.hover(move |s| s.bg(sel_hov_bg));
-                } else {
                     tile = tile
                         .border_1()
                         .border_color(with_alpha(scheme.surface, 0.0))
+                        .hover(move |s| s.bg(sel_hov_bg));
+                } else {
+                    tile = tile
+                        .border_1()
+                        .border_color(if is_cursor {
+                            scheme.primary
+                        } else {
+                            with_alpha(scheme.surface, 0.0)
+                        })
                         .hover(move |s| s.bg(hov_bg).border_color(scheme.primary));
                 }
                 tile.cursor(CursorStyle::PointingHand)
-                    .on_drag(
-                        DragFilesPayload {
-                            paths: drag_paths,
-                            label: drag_label,
-                        },
-                        move |payload, _, _, cx| {
-                            cx.set_global(PendingFileDragOut {
-                                paths: payload.paths.clone(),
-                            });
-                            cx.new(|_| DragFilesGhost {
-                                label: payload.label.clone(),
-                                count: payload.paths.len(),
-                                scheme,
-                                round_corners: round,
-                            })
-                        },
-                    )
+                    .when(is_video_tile, |d| {
+                        let hover_path = thumb_path.clone();
+                        let leave_path = thumb_path.clone();
+                        d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.start_video_hover_preview(
+                                    hover_path.clone(),
+                                    false,
+                                    pane_id,
+                                    idx,
+                                    cx,
+                                );
+                            } else {
+                                this.stop_video_hover_preview(&leave_path, cx);
+                            }
+                        }))
+                    })
+                    .when(!is_renaming, |d| {
+                        d.on_drag(
+                            DragFilesPayload {
+                                entries: drag_entries,
+                                label: drag_label,
+                                kind: drag_kind,
+                                is_dir,
+                            },
+                            move |payload, grab, _, cx| {
+                                cx.set_global(PendingFileDragOut {
+                                    paths: payload.paths(),
+                                });
+                                let _ = shell_weak_tile.update(cx, |shell, cx| {
+                                    shell.stop_all_video_hover();
+                                    shell.hover_tip = None;
+                                    cx.notify();
+                                });
+                                cx.new(|_| DragFilesGhost {
+                                    label: payload.label.clone(),
+                                    count: payload.entries.len(),
+                                    is_dir: payload.is_dir,
+                                    kind: payload.kind,
+                                    grab,
+                                    scheme,
+                                    round_corners: round,
+                                })
+                            },
+                        )
+                        .external_drag_payload::<DragFilesPayload>(|payload, _, _| {
+                            if payload.entries.is_empty() {
+                                None
+                            } else {
+                                Some(gpui::ExternalDragPayload::Files(
+                                    gpui::FileDragPaths::new(payload.entries.clone()),
+                                ))
+                            }
+                        })
+                    })
+                    .when_some(drop_dir_check, |d, dest_check| {
+                        d.can_drop(move |any, _, _| {
+                            if let Some(p) = any.downcast_ref::<DragFilesPayload>() {
+                                super::can_drop_paths_into_dir(&p.paths(), &dest_check)
+                            } else if let Some(p) = any.downcast_ref::<gpui::ExternalPaths>() {
+                                super::can_drop_paths_into_dir(p.paths(), &dest_check)
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                    .when_some(drop_dir_int, |d, dest| {
+                        d.drag_over::<DragFilesPayload>(move |s, _, _, _| {
+                            s.border_color(scheme.primary).bg(sel_hov_bg)
+                        })
+                        .on_drop(cx.listener(
+                            move |this, payload: &DragFilesPayload, window, cx| {
+                                this.drop_files_into_dir(
+                                    payload.paths(),
+                                    dest.clone(),
+                                    !window.modifiers().control,
+                                    cx,
+                                );
+                            },
+                        ))
+                    })
+                    .when_some(drop_dir_ext, |d, dest| {
+                        d.drag_over::<gpui::ExternalPaths>(move |s, _, _, _| {
+                            s.border_color(scheme.primary).bg(sel_hov_bg)
+                        })
+                        .on_drop(cx.listener(
+                            move |this, paths: &gpui::ExternalPaths, window, cx| {
+                                this.drop_files_into_dir(
+                                    paths.paths().to_vec(),
+                                    dest.clone(),
+                                    window.modifiers().shift,
+                                    cx,
+                                );
+                            },
+                        ))
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                         this.active_pane = pane_id;
@@ -1688,22 +2444,32 @@ impl PilotShell {
                                     cx,
                                 );
                             } else {
-                                sys::open_file(target_path.clone());
+                                this.activate_file_entry(target_path.clone(), cx);
                             }
                             return;
                         }
-                        if let Some(p) = this.panes.get_mut(&pane_id)
-                            && let Some(t) = p.active_mut()
-                        {
-                            t.selected.clear();
-                            t.selected.insert(Arc::clone(&rel_name));
-                            t.cursor = Some(idx);
-                            cx.notify();
-                        }
+                        this.select_entry_at(
+                            pane_id,
+                            idx,
+                            ev.modifiers().shift,
+                            ev.modifiers().control,
+                            cx,
+                        );
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                            this.active_pane = pane_id;
+                            if let Some(p) = this.panes.get_mut(&pane_id)
+                                && let Some(t) = p.active_mut()
+                            {
+                                if !t.selected.contains(&rel_for_right) {
+                                    t.selected.clear();
+                                    t.selected.insert(Arc::clone(&rel_for_right));
+                                    t.selection_anchor = Some(idx);
+                                }
+                                t.cursor = Some(idx);
+                            }
                             this.open_context_menu(
                                 ev.position,
                                 ContextMenuTarget::Entry {
@@ -1717,31 +2483,111 @@ impl PilotShell {
                             cx.stop_propagation();
                         }),
                     )
+                    .child(
+                        gpui::canvas(
+                            move |bounds, _, _| {
+                                item_bounds_tile
+                                    .borrow_mut()
+                                    .insert(idx, (Arc::clone(&rel_for_bounds), bounds));
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(6.0))
                     .child({
-                        let is_img = !is_dir && matches!(file_kind(entry), FileKind::Image);
+                        let is_img = !is_dir
+                            && (matches!(file_kind(entry), FileKind::Image | FileKind::Video)
+                                || (cfg!(target_os = "linux")
+                                    && entry.extension().eq_ignore_ascii_case("desktop")));
                         if is_img {
-                            match self.thumb_cache.get(&thumb_path) {
-                                Some(Some(ri)) => img(ri.clone())
+                            let active_video_frame = if is_video_tile {
+                                self.video_hover
+                                    .as_ref()
+                                    .filter(|hv| hv.path == thumb_path && !hv.floating)
+                                    .and_then(|hv| hv.frame.clone())
+                            } else {
+                                None
+                            };
+                            if let Some(ri) = active_video_frame {
+                                div()
+                                    .relative()
                                     .w(px(icon_px))
                                     .h(px(icon_px))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded(r(8.0, round))
-                                    .into_any_element(),
-                                Some(None) => m3_file_icon(entry, icon_px, &scheme),
-                                None => {
-                                    self.thumb_queue.borrow_mut().push(thumb_path);
-                                    m3_file_icon(entry, icon_px, &scheme)
+                                    .child(
+                                        img(ri)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .rounded(r(8.0, round)),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                match self.thumb_cache.get(&thumb_path) {
+                                    Some(Some(ri)) if is_video_tile => div()
+                                        .relative()
+                                        .w(px(icon_px))
+                                        .h(px(icon_px))
+                                        .child(
+                                            img(ri.clone())
+                                                .size_full()
+                                                .object_fit(ObjectFit::Contain)
+                                                .rounded(r(8.0, round)),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .right(px(4.0))
+                                                .bottom(px(4.0))
+                                                .w(px(18.0))
+                                                .h(px(18.0))
+                                                .rounded_full()
+                                                .bg(gpui::hsla(0.0, 0.0, 0.0, 0.62))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    gpui::svg()
+                                                        .path(Icon::PlayBadge.path())
+                                                        .size(px(10.0))
+                                                        .text_color(gpui::hsla(0.0, 0.0, 1.0, 0.95)),
+                                                ),
+                                        )
+                                        .into_any_element(),
+                                    Some(Some(ri)) => img(ri.clone())
+                                        .w(px(icon_px))
+                                        .h(px(icon_px))
+                                        .object_fit(ObjectFit::Contain)
+                                        .rounded(r(8.0, round))
+                                        .into_any_element(),
+                                    Some(None) => m3_file_icon(entry, icon_px, &scheme),
+                                    None => {
+                                        self.thumb_queue.borrow_mut().push(thumb_path);
+                                        m3_file_icon(entry, icon_px, &scheme)
+                                    }
                                 }
                             }
                         } else {
                             m3_file_icon(entry, icon_px, &scheme)
                         }
                     })
-                    .child(
+                    .child(if is_renaming {
+                        div()
+                            .w_full()
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(r(6.0, round))
+                            .bg(scheme.surface_container_highest)
+                            .border_1()
+                            .border_color(scheme.primary)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(self.rename_input.clone())
+                            .into_any_element()
+                    } else {
                         div()
                             .w_full()
                             .text_center()
@@ -1749,8 +2595,9 @@ impl PilotShell {
                             .whitespace_nowrap()
                             .text_size(px(12.0))
                             .text_color(fg)
-                            .child(name),
-                    )
+                            .child(name)
+                            .into_any_element()
+                    })
                     .child(
                         div()
                             .text_size(px(10.5))
@@ -1765,6 +2612,7 @@ impl PilotShell {
 
         div()
             .id(("grid-scroll", pane_id.0))
+            .track_scroll(&grid_scroll)
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1776,6 +2624,7 @@ impl PilotShell {
             .content_start()
             .gap(px(8.0))
             .on_scroll(cx.listener(move |this, ev: &gpui::ScrollEvent, _, cx| {
+                this.stop_all_video_hover();
                 if ev.modifiers.control {
                     let dy = match ev.delta {
                         gpui::ScrollDelta::Lines(p) => p.y,
@@ -1793,6 +2642,16 @@ impl PilotShell {
                     }
                 }
             }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    this.active_pane = pane_id;
+                    this.dismiss_popups_and_blur(window, cx);
+                    let additive = ev.modifiers.control || ev.modifiers.shift;
+                    this.start_marquee(pane_id, ev.position, additive, cx);
+                    cx.stop_propagation();
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -1814,6 +2673,7 @@ impl PilotShell {
     fn render_loading_state(&self, loc: &TabLocation) -> AnyElement {
         let subtitle = match loc {
             TabLocation::ThisPc => "此电脑".to_owned(),
+            TabLocation::Trash => "回收站".to_owned(),
             TabLocation::Folder(p) => p.to_string_lossy().into_owned(),
         };
         div()
@@ -1871,7 +2731,10 @@ impl PilotShell {
         };
         let round = self.config.round_corners;
         let scheme = self.scheme;
+        let is_trash = matches!(tab.location, TabLocation::Trash);
         let (sel_d, tot_d, sel_f, tot_f) = tab.counts();
+        let trash_total = self.trash_items.len();
+        let trash_sel = self.trash_selected.len();
 
         let is_open = pane.view_popup_anim.is_open();
         let view_btn_bg = if is_open {
@@ -1988,11 +2851,21 @@ impl PilotShell {
                                 }),
                         )
                     })
-                    .child(format!("文件夹 {sel_d}/{tot_d}"))
-                    .child(format!("文件 {sel_f}/{tot_f}"))
+                    .when(!is_trash, |d| {
+                        d.child(format!("文件夹 {sel_d}/{tot_d}"))
+                            .child(format!("文件 {sel_f}/{tot_f}"))
+                    })
+                    .when(is_trash, |d| {
+                        d.child(if trash_sel > 0 {
+                            format!("已选 {trash_sel}/{trash_total} 项")
+                        } else {
+                            format!("回收站 {trash_total} 项")
+                        })
+                    })
                     .child(
                         div()
                             .id(("view-btn", pane_id.0))
+                            .relative()
                             .h(px(24.0))
                             .px(px(10.0))
                             .rounded(r(999.0, round))
@@ -2019,6 +2892,7 @@ impl PilotShell {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(record_bounds_cell(pane.view_btn_bounds.clone()))
                             .child(
                                 svg()
                                     .path(Icon::ViewList.path())
@@ -2116,19 +2990,48 @@ impl PilotShell {
             )))
             .into_any_element();
 
-        div()
-            .absolute()
-            .right(px(10.0))
-            .bottom(px(38.0))
-            .child(drawer_shell(
-                p,
-                250.0,
-                DrawerDirection::Up,
-                round,
-                &scheme,
-                card,
-            ))
-            .into_any_element()
+        let measure_key = format!("view-popup-{}", pane_id.0);
+        let measured_h = self
+            .popover_heights
+            .borrow()
+            .get(&measure_key)
+            .copied()
+            .unwrap_or(250.0);
+        let target_w = 216.0_f32;
+        let pane_b = pane.pane_bounds.get();
+        let btn_b = pane.view_btn_bounds.get();
+        let (pane_w, pane_h) = pane_b.map_or((800.0, 600.0), |b| {
+            (f32::from(b.size.width), f32::from(b.size.height))
+        });
+        let origin = match (btn_b, pane_b) {
+            (Some(btn), Some(pb)) => Some(bounds_to_local_rect(btn, pb)),
+            _ => None,
+        };
+        let target_x = (pane_w - target_w - 10.0).max(8.0);
+        let (target_y, _) = if let Some((_, oy, _, oh)) = origin {
+            place_popover_y(oy, oy + oh, pane_h, measured_h)
+        } else {
+            ((pane_h - 38.0 - measured_h).max(8.0), measured_h)
+        };
+
+        popover_transform_shell(
+            PopoverTransformSpec {
+                measure_key,
+                measured_heights: self.popover_heights.clone(),
+                origin,
+                origin_bg: scheme.primary_container,
+                target_x,
+                target_y,
+                target_w,
+                target_h: measured_h,
+                target_bg: scheme.surface_container_high,
+                progress: p,
+                round_corners: round,
+                border_color: Some(with_alpha(scheme.outline_variant, 0.45)),
+                fixed_h: false,
+            },
+            card,
+        )
     }
 
     /// Renders the `⋮` folder bar settings menu (matching screenshot #9, with phone-style pop-in/retract).
@@ -2145,7 +3048,7 @@ impl PilotShell {
         let is_tree = tab.view_mode == ViewMode::Tree;
         let cur_dir = match &tab.location {
             TabLocation::Folder(d) => Some(d.clone()),
-            TabLocation::ThisPc => None,
+            TabLocation::ThisPc | TabLocation::Trash => None,
         };
         let hov_bg = state_hover(scheme.surface_container_high, scheme.on_surface);
         let prs_bg = state_pressed(scheme.surface_container_high, scheme.on_surface);
@@ -2302,17 +3205,26 @@ impl PilotShell {
                 Some("Ctrl+,"),
                 None,
                 Box::new(cx.listener(move |this, _, window, cx| {
+                    let origin = this
+                        .panes
+                        .get(&pane_id)
+                        .and_then(|p| p.more_btn_bounds.get())
+                        .map(bounds_to_rect);
                     if let Some(p) = this.panes.get_mut(&pane_id) {
                         p.folder_menu_anim.close();
                     }
-                    this.open_settings_modal(SettingsTab::General, window, cx);
+                    this.open_settings_modal_from(SettingsTab::General, origin, window, cx);
                 })),
             ))
             .when_some(dir_exp, |d, dir| {
+                #[cfg(windows)]
+                let exp_label = "在资源管理器中打开";
+                #[cfg(not(windows))]
+                let exp_label = "在系统文件管理器中打开";
                 d.child(menu_row(
                     "fm-explorer",
                     Icon::Explorer,
-                    "在资源管理器中打开",
+                    exp_label,
                     None,
                     None,
                     Box::new(cx.listener(move |this, _, _, cx| {
@@ -2397,19 +3309,48 @@ impl PilotShell {
             ))
             .into_any_element();
 
-        div()
-            .absolute()
-            .right(px(10.0))
-            .top(px(82.0))
-            .child(drawer_shell(
-                p,
-                400.0,
-                DrawerDirection::Down,
-                round,
-                &scheme,
-                card,
-            ))
-            .into_any_element()
+        let measure_key = format!("folder-menu-{}", pane_id.0);
+        let measured_h = self
+            .popover_heights
+            .borrow()
+            .get(&measure_key)
+            .copied()
+            .unwrap_or(380.0);
+        let target_w = 270.0_f32;
+        let pane_b = pane.pane_bounds.get();
+        let btn_b = pane.more_btn_bounds.get();
+        let (pane_w, pane_h) = pane_b.map_or((800.0, 600.0), |b| {
+            (f32::from(b.size.width), f32::from(b.size.height))
+        });
+        let origin = match (btn_b, pane_b) {
+            (Some(btn), Some(pb)) => Some(bounds_to_local_rect(btn, pb)),
+            _ => None,
+        };
+        let target_x = (pane_w - target_w - 10.0).max(8.0);
+        let (target_y, _) = if let Some((_, oy, _, oh)) = origin {
+            place_popover_y(oy, oy + oh, pane_h, measured_h)
+        } else {
+            (82.0, measured_h)
+        };
+
+        popover_transform_shell(
+            PopoverTransformSpec {
+                measure_key,
+                measured_heights: self.popover_heights.clone(),
+                origin,
+                origin_bg: scheme.primary_container,
+                target_x,
+                target_y,
+                target_w,
+                target_h: measured_h,
+                target_bg: scheme.surface_container_high,
+                progress: p,
+                round_corners: round,
+                border_color: Some(with_alpha(scheme.outline_variant, 0.45)),
+                fixed_h: false,
+            },
+            card,
+        )
     }
 
     /// Text-free, larger, pure-graphic 5-zone dock targets with Emphasized curve pop-in.

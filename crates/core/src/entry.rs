@@ -204,6 +204,24 @@ impl Entry {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let meta = entry.metadata().ok()?;
+        #[cfg(not(windows))]
+        if meta.file_type().is_symlink()
+            && let Ok(target_meta) = std::fs::metadata(entry.path())
+        {
+            let attributes = attributes_of(&meta);
+            let is_dir = target_meta.is_dir();
+            let size = if is_dir { 0 } else { target_meta.len() };
+            return Some(
+                Self::new(
+                    name.as_ref(),
+                    EntryKind::Link { is_dir },
+                    size,
+                    meta.modified().ok(),
+                    attributes,
+                )
+                .with_created(meta.created().ok()),
+            );
+        }
         Some(Self::from_metadata(&name, &meta))
     }
 
@@ -515,5 +533,35 @@ mod tests {
         // No placeholder at all: nothing is flagged.
         assert!(unsynced_by_attributes(&[fresh, ini]).is_empty());
         assert!(unsynced_by_attributes(&[synced]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn from_dir_entry_resolves_symlink_target_kind_and_size() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let real_file = dir.path().join("target.txt");
+        let real_dir = dir.path().join("target_dir");
+        std::fs::write(&real_file, b"hello world").expect("write file");
+        std::fs::create_dir(&real_dir).expect("mkdir");
+        std::os::unix::fs::symlink(&real_file, dir.path().join("link_file")).expect("symlink file");
+        std::os::unix::fs::symlink(&real_dir, dir.path().join("link_dir")).expect("symlink dir");
+
+        let mut link_file_entry = None;
+        let mut link_dir_entry = None;
+        for item in std::fs::read_dir(dir.path()).expect("read_dir").flatten() {
+            let e = Entry::from_dir_entry(&item).expect("from_dir_entry");
+            match e.name.as_ref() {
+                "link_file" => link_file_entry = Some(e),
+                "link_dir" => link_dir_entry = Some(e),
+                _ => {}
+            }
+        }
+        let lf = link_file_entry.expect("link_file");
+        assert_eq!(lf.kind, EntryKind::Link { is_dir: false });
+        assert_eq!(lf.size, 11);
+
+        let ld = link_dir_entry.expect("link_dir");
+        assert_eq!(ld.kind, EntryKind::Link { is_dir: true });
+        assert!(ld.is_dir_like());
     }
 }

@@ -130,3 +130,9 @@
 - [x] Round 15（详情视图窄窗格列宽自适应比例）：
   - [x] 在 `PaneState` 中通过 `details_width` 测量详情表头实际宽度，并由 `compute_effective_details_cols` 按比例自适应缩放右侧 `类型`/`修改日期`/`创建日期`/`大小` 列，保证 `名称` 列在窄分栏或还原窗口时始终保留可读宽度（不再被压成 0px）
   - [x] `ColResizeDrag` 接入缩放系数 `scale`，窄窗格下拖动列分隔线依然与鼠标 1:1 同步
+- [x] Round 16（接管系统文件管理器覆盖 `Directory` / `Drive` 优先级键）：
+  - [x] `sync_default_file_manager` 新增 `sync_dir_and_drive_handlers`（覆盖 `HKCU\Software\Classes\Directory\shell\open\command` 与 `Drive\shell\open\command` 及 `DelegateExecute=""`，并用 `pilot-dir-drive-backup.json` 备份还原），同时调用 `SHChangeNotify(SHCNE_ASSOCCHANGED, ...)` 刷新系统外壳关联缓存
+  - [x] `PilotShell::new` 在 `default_file_manager = true` 时启动自动同步，升级后立即接管原先被 `FPilot.exe` 占用的 `Directory`/`Drive` 键
+- [x] Round 17（工作区管理与关闭自动持久化）：
+  - [x] 左上角侧栏图标右侧新增窗口图标 `tb-workspace`，点击按 M3 强调曲线弹出工作区管理面板，支持切换工作区、**新建工作区**、**复制当前**、重命名与删除
+  - [x] 在 `PilotConfig` 中持久化 `workspaces`（完整保存分栏树、各窗格标签页路径与缩放/视图状态）及 `active_workspace_id`；`PilotShell::drop` 与分栏/标签/导航变更时自动保存，下次启动自动恢复上次关闭时的最后一个工作区

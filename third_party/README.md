@@ -608,3 +608,10 @@ With them, tests read what a screen reader is given through `Window::debug_a11y_
 
 The `examples`, `tests` and `benches` folders and their
 `Cargo.toml` entries are left out. Offered upstream; drop this copy once a gpui-pre has it.
+
+## gpui-pre-wgpu 0.3.14
+
+Zed's wgpu renderer crate (Apache-2.0), unchanged except for:
+
+- `src/wgpu_context.rs` `WgpuContext::instance` & `WgpuContext::create_device`: on Linux, default `wgpu::Instance` backends to `wgpu::Backends::from_env().unwrap_or(wgpu::Backends::VULKAN)` instead of unconditionally probing `VULKAN | GL`, and request `wgpu::Features::PIPELINE_CACHE` when supported by the adapter.
+- `src/wgpu_renderer.rs` `WgpuRendererCore::create_pipelines`: load and asynchronously persist a per-adapter `wgpu::PipelineCache` blob under `$XDG_CACHE_HOME/arke/` (or `$HOME/.cache/arke/` / `%LOCALAPPDATA%\Arke\cache\`) so render pipelines skip redundant cold compilation across launches.

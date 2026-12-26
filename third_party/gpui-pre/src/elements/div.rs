@@ -3163,6 +3163,9 @@ impl Interactivity {
                                     listener(drag.value.as_ref(), window, cx);
                                     window.refresh();
                                     cx.stop_propagation();
+                                    break;
+                                } else {
+                                    cx.active_drag = Some(drag);
                                 }
                             }
                         }

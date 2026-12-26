@@ -38,7 +38,10 @@ arke-ui = { path = "crates/ui" }
 # (0.3.14 = zed@f126950). The API changes between snapshots, so the version is pinned.
 # Equivalent git source: `git = "https://github.com/zed-industries/zed", rev = "f126950"`.
 gpui = { package = "gpui-pre", version = "=0.3.14" }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+# Linux: gpui-pre-platform only links a display backend (gpui-pre-linux's Wayland/X11)
+# when its `wayland`/`x11` features are on; without them the build is headless and no
+# window ever appears. Windows/macOS ignore these features.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland"] }
 # Its Windows platform (patched, see `[patch.crates-io]`): Arke takes dropped virtual files from it
 gpui_windows = { package = "gpui-pre-windows", version = "=0.3.14" }
 
@@ -229,6 +232,8 @@ incremental = false
 # Test windows build the accessibility tree, so tests can read it (#322).
 gpui-pre = { path = "third_party/gpui-pre" }
 gpui-pre-windows = { path = "third_party/gpui-pre-windows" }
+gpui-pre-wgpu = { path = "third_party/gpui-pre-wgpu" }
+gpui-pre-linux = { path = "third_party/gpui-pre-linux" }
 # AccessKit's Windows adapter, which GPUI's uses: a menu item's key and access key reach UI
 # Automation (#795). Re-apply when GPUI moves to another accesskit_windows.
 accesskit_windows = { path = "third_party/accesskit_windows" }

@@ -99,6 +99,12 @@ pub fn emphasized_accelerate(t: f32) -> f32 {
     cubic_bezier(0.30, 0.00, 0.80, 0.15, t)
 }
 
+/// Gentle Container Transform curve matching `desktop-grid`'s `ContextMenuCard` / `FolderPopupCard`:
+/// `cubic-bezier(0.22, 0.00, 0.12, 1.00)`.
+pub fn container_transform(t: f32) -> f32 {
+    cubic_bezier(0.22, 0.00, 0.12, 1.00, t)
+}
+
 /// Which Emphasized curve an [`AnimTrack`] follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CurveKind {
@@ -108,6 +114,8 @@ pub enum CurveKind {
     EmphasizedDecelerate,
     /// Slow-out fast-in for closing / collapsing `(0.30, 0.00, 0.80, 0.15)`.
     EmphasizedAccelerate,
+    /// Gentle M3 Container Transform `(0.22, 0.00, 0.12, 1.00)` (from `desktop-grid`).
+    ContainerTransform,
 }
 
 impl CurveKind {
@@ -116,6 +124,7 @@ impl CurveKind {
             Self::Emphasized => emphasized(t),
             Self::EmphasizedDecelerate => emphasized_decelerate(t),
             Self::EmphasizedAccelerate => emphasized_accelerate(t),
+            Self::ContainerTransform => container_transform(t),
         }
     }
 }
@@ -296,6 +305,157 @@ where
     .into_any_element()
 }
 
+/// Second-order spring specification (`mass = 1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpringSpec {
+    /// Damping ratio (`1.0` = critically damped / zero overshoot, `< 1.0` = underdamped bounce).
+    pub damping: f32,
+    /// Stiffness constant `k`.
+    pub stiffness: f32,
+}
+
+impl SpringSpec {
+    /// Popover / Modal Container Transform (critically damped, zero overshoot).
+    pub const MODAL_TRANSFORM: Self = Self {
+        damping: 1.0,
+        stiffness: 680.0,
+    };
+    /// M3 Switch thumb horizontal position spring (underdamped bounce).
+    pub const SWITCH_POS: Self = Self {
+        damping: 0.58,
+        stiffness: 520.0,
+    };
+    /// M3 Switch thumb diameter spring (mild overshoot on press/release).
+    pub const SWITCH_SIZE: Self = Self {
+        damping: 0.72,
+        stiffness: 560.0,
+    };
+}
+
+/// Interruptible second-order spring state stepped with substepped semi-implicit Euler.
+///
+/// Preserves `value` and `velocity` on mid-flight target changes for `C¹` continuity.
+#[derive(Clone, Copy, Debug)]
+pub struct SpringState {
+    pub value: f32,
+    pub target: f32,
+    pub velocity: f32,
+    pub spec: SpringSpec,
+}
+
+impl SpringState {
+    /// Creates a spring starting at `initial` heading toward `target`.
+    pub const fn new(initial: f32, target: f32, spec: SpringSpec) -> Self {
+        Self {
+            value: initial,
+            target,
+            velocity: 0.0,
+            spec,
+        }
+    }
+
+    /// Creates a settled spring already at `value`.
+    pub const fn settled(value: f32, spec: SpringSpec) -> Self {
+        Self::new(value, value, spec)
+    }
+
+    /// Returns whether position and velocity have converged within `eps`.
+    pub fn is_settled(&self, eps: f32) -> bool {
+        (self.target - self.value).abs() <= eps && self.velocity.abs() <= eps * 10.0
+    }
+
+    /// Updates the target without resetting `value` or `velocity` (mid-flight reversal).
+    pub fn set_target(&mut self, target: f32) {
+        if !animations_enabled() {
+            self.value = target;
+            self.target = target;
+            self.velocity = 0.0;
+            return;
+        }
+        self.target = target;
+    }
+
+    /// Drives the spring toward `1.0` (open).
+    pub fn open(&mut self) {
+        self.set_target(1.0);
+    }
+
+    /// Drives the spring toward `0.0` (closed).
+    pub fn close(&mut self) {
+        self.set_target(0.0);
+    }
+
+    /// Immediately snaps the spring to `val` with zero velocity.
+    pub fn snap(&mut self, val: f32) {
+        self.value = val;
+        self.target = val;
+        self.velocity = 0.0;
+    }
+
+    /// Returns the current spring value.
+    pub const fn value(&self) -> f32 {
+        self.value
+    }
+
+    /// Returns true while the target is open (`> 0.5`).
+    pub fn is_open(&self) -> bool {
+        self.target > 0.5
+    }
+
+    /// Returns true while the surface should stay mounted/visible (`value > 0.005` or opening).
+    pub fn is_visible(&self) -> bool {
+        self.value > 0.005 || self.target > 0.5
+    }
+
+    /// Returns true while the spring is actively moving.
+    pub fn is_running(&self) -> bool {
+        !self.is_settled(0.0004)
+    }
+
+    /// Advances the spring by `dt` seconds. Returns `true` if still moving.
+    pub fn step(&mut self, dt: f32) -> bool {
+        if !animations_enabled() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        if self.is_settled(0.0004) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
+        let dt = dt.clamp(0.0, 0.033);
+        let steps = ((dt / 0.008).ceil() as usize).clamp(1, 8);
+        let h = dt / steps as f32;
+        let omega = self.spec.stiffness.sqrt();
+        let c = 2.0 * self.spec.damping * omega;
+        let k = self.spec.stiffness;
+
+        for _ in 0..steps {
+            let accel = k * (self.target - self.value) - c * self.velocity;
+            self.velocity += accel * h;
+            self.value += self.velocity * h;
+        }
+
+        if self.is_settled(0.0004) {
+            self.value = self.target;
+            self.velocity = 0.0;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+/// Computes a safe animation delta-time in seconds, clamping idle wakeups to `1/60s`.
+pub fn clamped_spring_dt(elapsed_secs: f32) -> f32 {
+    if elapsed_secs > 0.05 || elapsed_secs <= 0.0 {
+        1.0 / 60.0
+    } else {
+        elapsed_secs.clamp(0.001, 0.033)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +521,54 @@ mod tests {
             "close should be fast-out slow-in (EmphasizedDecelerate), got {}",
             track.value()
         );
+    }
+
+    #[test]
+    fn modal_transform_spring_is_critically_damped_no_overshoot() {
+        set_animations_enabled(true);
+        let mut sp = SpringState::settled(0.0, SpringSpec::MODAL_TRANSFORM);
+        sp.open();
+        let mut max_val = 0.0_f32;
+        let mut moving = true;
+        let mut frames = 0;
+        while moving && frames < 180 {
+            moving = sp.step(1.0 / 60.0);
+            max_val = max_val.max(sp.value());
+            frames += 1;
+        }
+        assert!(max_val <= 1.001, "expected no overshoot, got {max_val}");
+        assert!((sp.value() - 1.0).abs() < 1e-3);
+        assert!(frames < 60, "expected crisp settle, took {frames} frames");
+    }
+
+    #[test]
+    fn switch_pos_spring_bounces_and_reverses_smoothly() {
+        set_animations_enabled(true);
+        let mut sp = SpringState::settled(0.0, SpringSpec::SWITCH_POS);
+        sp.open();
+        let mut max_val = 0.0_f32;
+        for _ in 0..30 {
+            sp.step(1.0 / 60.0);
+            max_val = max_val.max(sp.value());
+        }
+        assert!(max_val > 1.03, "expected underdamped overshoot, got {max_val}");
+
+        // Mid-flight interrupt preserves velocity before pulling back.
+        let mut rev = SpringState::settled(0.0, SpringSpec::MODAL_TRANSFORM);
+        rev.open();
+        for _ in 0..5 {
+            rev.step(1.0 / 60.0);
+        }
+        let v_mid = rev.velocity;
+        assert!(v_mid > 0.0);
+        rev.close();
+        assert_eq!(rev.velocity, v_mid);
+        let mut moving = true;
+        let mut frames = 0;
+        while moving && frames < 180 {
+            moving = rev.step(1.0 / 60.0);
+            frames += 1;
+        }
+        assert!((rev.value() - 0.0).abs() < 1e-3);
     }
 }

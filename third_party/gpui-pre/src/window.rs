@@ -4193,10 +4193,12 @@ impl Window {
             prompt_element = Some(element);
             self.prompt = Some(prompt);
         } else if let Some(active_drag) = cx.active_drag.take() {
-            let mut element = active_drag.view.clone().into_any_element();
-            let offset = self.mouse_position() - active_drag.cursor_offset;
-            element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
-            active_drag_element = Some(element);
+            if !(cfg!(target_os = "linux") && cx.has_platform_owned_drag()) {
+                let mut element = active_drag.view.clone().into_any_element();
+                let offset = self.mouse_position() - active_drag.cursor_offset;
+                element.prepaint_as_root(offset, AvailableSpace::min_size(), self, cx);
+                active_drag_element = Some(element);
+            }
             cx.active_drag = Some(active_drag);
         } else {
             tooltip_element = self.prepaint_tooltip(cx);
@@ -6316,6 +6318,10 @@ impl Window {
             PlatformInput::KeyDown(_) | PlatformInput::KeyUp(_) => event,
         };
 
+        if matches!(&event, PlatformInput::MouseDown(_)) {
+            cx.end_platform_drag(self.handle.window_id());
+        }
+
         if let Some(any_mouse_event) = event.mouse_event() {
             self.dispatch_mouse_event(any_mouse_event, cx);
         } else if let Some(any_key_event) = event.keyboard_event() {
@@ -6353,13 +6359,33 @@ impl Window {
     }
 
     fn promote_external_drag_to_platform(&mut self, event: &PlatformInput, cx: &mut App) {
-        let PlatformInput::MouseMove(mouse_move) = event else {
-            return;
+        let should_promote = match event {
+            PlatformInput::MouseMove(mouse_move) => {
+                if mouse_move.pressed_button != Some(MouseButton::Left) {
+                    return;
+                }
+                let pos = mouse_move.position;
+                let out_of_bounds =
+                    !Bounds::new(Point::default(), self.viewport_size).contains(&pos);
+                #[cfg(target_os = "linux")]
+                let near_edge = {
+                    let edge = px(4.0);
+                    pos.x <= edge
+                        || pos.y <= edge
+                        || pos.x >= self.viewport_size.width - edge
+                        || pos.y >= self.viewport_size.height - edge
+                };
+                #[cfg(not(target_os = "linux"))]
+                let near_edge = false;
+                out_of_bounds || near_edge
+            }
+            #[cfg(target_os = "linux")]
+            PlatformInput::MouseExited(mouse_exited) => {
+                mouse_exited.pressed_button == Some(MouseButton::Left)
+            }
+            _ => return,
         };
-        if mouse_move.pressed_button != Some(MouseButton::Left) {
-            return;
-        }
-        if Bounds::new(Point::default(), self.viewport_size).contains(&mouse_move.position) {
+        if !should_promote {
             return;
         }
         if !self.platform_window.can_start_external_drag() {

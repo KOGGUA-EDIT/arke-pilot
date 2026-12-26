@@ -3188,6 +3188,10 @@ impl App {
         true
     }
 
+    pub(crate) fn has_platform_owned_drag(&self) -> bool {
+        self.platform_owned_drag.is_some()
+    }
+
     pub(crate) fn end_platform_drag(&mut self, source_window: WindowId) -> bool {
         if !self
             .platform_owned_drag

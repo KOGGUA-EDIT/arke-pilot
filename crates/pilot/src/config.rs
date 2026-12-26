@@ -7,6 +7,68 @@ use serde::{Deserialize, Serialize};
 
 use crate::theme::ColorOverrides;
 
+/// Saved split orientation for workspace persistence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedSplitAxis {
+    /// Left / Right side-by-side split.
+    Horizontal,
+    /// Top / Bottom stacked split.
+    Vertical,
+}
+
+/// Serializable layout tree node for workspace persistence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SavedLayoutNode {
+    /// Leaf pane referencing `SavedPane::id`.
+    Leaf(u64),
+    /// Split dividing space between two subtrees.
+    Split {
+        /// Horizontal or Vertical split.
+        axis: SavedSplitAxis,
+        /// Fraction of space given to `first`.
+        ratio: f32,
+        /// Left or Top child.
+        first: Box<Self>,
+        /// Right or Bottom child.
+        second: Box<Self>,
+    },
+}
+
+/// Serializable tab state inside a saved pane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTab {
+    /// Folder path (`None` = `此电脑`).
+    pub path: Option<PathBuf>,
+    /// Zoom percentage (`0..=100`, encodes `ViewMode`).
+    pub zoom_pct: u8,
+}
+
+/// Serializable pane group inside a workspace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedPane {
+    /// Stable pane id within this workspace snapshot.
+    pub id: u64,
+    /// Ordered tabs in this pane.
+    pub tabs: Vec<SavedTab>,
+    /// Index of the active tab.
+    pub active_tab: usize,
+}
+
+/// Persisted workspace layout + open tabs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkspaceRecord {
+    /// Unique workspace id.
+    pub id: u64,
+    /// User-visible workspace name.
+    pub name: String,
+    /// Split tree layout.
+    pub layout: SavedLayoutNode,
+    /// Panes referenced by `layout`.
+    pub panes: Vec<SavedPane>,
+    /// Focused pane id.
+    pub active_pane: u64,
+}
+
 /// Persistent user configuration for `arke-pilot`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -47,6 +109,8 @@ pub struct PilotConfig {
     pub default_file_manager: bool,
     /// Also intercept `Win+E` / File Explorer opennewwindow on Windows.
     pub takeover_win_e: bool,
+    /// Keep process warm in the background after the last window closes for instant relaunch.
+    pub background_resident: bool,
     /// Bookmarked folder paths.
     pub bookmarks: Vec<PathBuf>,
     /// Recently visited folder paths.
@@ -55,6 +119,10 @@ pub struct PilotConfig {
     pub favorite_context_actions: Vec<String>,
     /// Custom shortcut overrides (`command_id -> GPUI keystroke string`).
     pub shortcuts: BTreeMap<String, String>,
+    /// Saved workspaces (layout + tabs).
+    pub workspaces: Vec<WorkspaceRecord>,
+    /// Last active workspace id (restored on next launch).
+    pub active_workspace_id: u64,
 }
 
 impl Default for PilotConfig {
@@ -78,10 +146,13 @@ impl Default for PilotConfig {
             surface_depth: 0.0,
             default_file_manager: false,
             takeover_win_e: false,
+            background_resident: cfg!(target_os = "linux"),
             bookmarks: Vec::new(),
             recents: Vec::new(),
             favorite_context_actions: Vec::new(),
             shortcuts: BTreeMap::new(),
+            workspaces: Vec::new(),
+            active_workspace_id: 1,
         }
     }
 }
@@ -218,6 +289,53 @@ mod tests {
 
         let loaded = PilotConfig::load_from(&file);
         assert_eq!(loaded, cfg);
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn workspace_persistence_roundtrip() {
+        let dir = std::env::temp_dir().join("arke_pilot_ws_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("pilot-ws.json");
+
+        let mut cfg = PilotConfig::default();
+        cfg.active_workspace_id = 2;
+        cfg.workspaces.push(WorkspaceRecord {
+            id: 2,
+            name: "开发工作区".to_owned(),
+            layout: SavedLayoutNode::Split {
+                axis: SavedSplitAxis::Horizontal,
+                ratio: 0.45,
+                first: Box::new(SavedLayoutNode::Leaf(1)),
+                second: Box::new(SavedLayoutNode::Leaf(2)),
+            },
+            panes: vec![
+                SavedPane {
+                    id: 1,
+                    tabs: vec![SavedTab {
+                        path: Some(PathBuf::from(r"D:\app edit")),
+                        zoom_pct: 16,
+                    }],
+                    active_tab: 0,
+                },
+                SavedPane {
+                    id: 2,
+                    tabs: vec![SavedTab {
+                        path: None,
+                        zoom_pct: 10,
+                    }],
+                    active_tab: 0,
+                },
+            ],
+            active_pane: 2,
+        });
+        cfg.save_to(&file);
+
+        let loaded = PilotConfig::load_from(&file);
+        assert_eq!(loaded.active_workspace_id, 2);
+        assert_eq!(loaded.workspaces.len(), 1);
+        assert_eq!(loaded.workspaces[0].name, "开发工作区");
 
         let _ = std::fs::remove_file(&file);
     }

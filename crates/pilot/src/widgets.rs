@@ -1,6 +1,7 @@
 //! Material Design 3 widgets adhering to the borderless tonal hierarchy and segmented capsule specs.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use std::hash::{Hash as _, Hasher as _};
@@ -12,20 +13,72 @@ use arke_core::Entry;
 use arke_core::filetype::{FileKind, file_kind};
 use arke_ui::assets::Icon;
 use gpui::{
-    AnyElement, Bounds, CursorStyle, DispatchPhase, ElementId, HitboxBehavior, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, ScrollEvent,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Window, canvas, div, point, prelude::*,
-    px, svg,
+    AnyElement, Bounds, BoxShadow, CursorStyle, DispatchPhase, ElementId, HitboxBehavior, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Window, canvas, div,
+    point, prelude::*, px, svg,
 };
 
-use crate::motion::emphasized_decelerate;
+use crate::motion::{SpringSpec, SpringState, emphasized_decelerate};
 use crate::theme::{M3Scheme, blend, state_hover, state_pressed, with_alpha};
+
+/// Window-space anchor bounds recorded by trigger buttons for Container Transform popovers.
+pub type AnchorBoundsMap = Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>;
+/// Measured natural content heights for Container Transform popovers (prevents final-frame jump).
+pub type MeasuredHeightsMap = Rc<RefCell<HashMap<String, f32>>>;
+
+struct SwitchSpringEntry {
+    pos: SpringState,
+    size: SpringState,
+    checked: bool,
+}
 
 thread_local! {
     static ACTIVE_SLIDER: Cell<Option<u64>> = const { Cell::new(None) };
     static ACTIVE_SLIDER_GEOM: Cell<(f32, f32)> = const { Cell::new((0.0, 1.0)) };
     static ACTIVE_SCROLLBAR: Cell<Option<u64>> = const { Cell::new(None) };
     static ACTIVE_SCROLLBAR_GEOM: Cell<(f32, f32)> = const { Cell::new((0.0, 1.0)) };
+    static PRESSED_SWITCH: Cell<Option<u64>> = const { Cell::new(None) };
+    static SWITCH_SPRINGS: RefCell<HashMap<u64, SwitchSpringEntry>> = RefCell::new(HashMap::new());
+}
+
+/// Steps all active M3 Switch position/size springs. Returns `true` if any switch is still animating.
+pub fn tick_switch_springs(dt: f32) -> bool {
+    let pressed = PRESSED_SWITCH.with(Cell::get);
+    SWITCH_SPRINGS.with(|map| {
+        let mut map = map.borrow_mut();
+        let mut active = false;
+        for (&key, entry) in map.iter_mut() {
+            let base_size = if entry.checked { 24.0 } else { 16.0 };
+            let target_size = if pressed == Some(key) { 28.0 } else { base_size };
+            entry.size.set_target(target_size);
+            active |= entry.pos.step(dt);
+            active |= entry.size.step(dt);
+        }
+        active
+    })
+}
+
+fn switch_spring_state(key: u64, checked: bool) -> (f32, f32, bool) {
+    let pressed = PRESSED_SWITCH.with(Cell::get) == Some(key);
+    let target_pos = if checked { 1.0 } else { 0.0 };
+    let base_size = if checked { 24.0 } else { 16.0 };
+    let target_size = if pressed { 28.0 } else { base_size };
+
+    SWITCH_SPRINGS.with(|map| {
+        let mut map = map.borrow_mut();
+        let entry = map.entry(key).or_insert_with(|| SwitchSpringEntry {
+            pos: SpringState::settled(target_pos, SpringSpec::SWITCH_POS),
+            size: SpringState::settled(target_size, SpringSpec::SWITCH_SIZE),
+            checked,
+        });
+        let changed = entry.checked != checked;
+        entry.checked = checked;
+        entry.pos.set_target(target_pos);
+        entry.size.set_target(target_size);
+        let moving = changed || entry.pos.is_running() || entry.size.is_running();
+        (entry.pos.value(), entry.size.value(), moving)
+    })
 }
 
 fn hash_id(id: &ElementId) -> u64 {
@@ -43,7 +96,8 @@ pub fn r(px_val: f32, round_corners: bool) -> Pixels {
     }
 }
 
-/// Renders an M3 Switch (wide pill track + animated thumb with check state).
+/// Renders an M3 Switch (`56×32px` capsule track, `16px` off / `24px` on / `28px` pressed thumb)
+/// driven by interruptible springs (`0.58/520` position bounce, `0.72/560` diameter).
 pub fn m3_switch(
     id: impl Into<ElementId>,
     anim_t: f32,
@@ -51,42 +105,112 @@ pub fn m3_switch(
     scheme: &M3Scheme,
     on_toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let t = anim_t.clamp(0.0, 1.0);
-    let track_bg = blend(scheme.surface_container_highest, scheme.primary, t);
-    let border_col = blend(scheme.outline, scheme.primary, t);
-    let thumb_bg = blend(scheme.outline, scheme.on_primary, t);
-    let thumb_size = 14.0 + 4.0 * t;
-    let thumb_left = 3.0 + t * (44.0 - 6.0 - thumb_size);
-    let thumb_top = (24.0 - thumb_size) * 0.5;
-    let track_r = r(999.0, round_corners);
-    let hov_bg = state_hover(track_bg, scheme.on_surface);
+    let el_id: ElementId = id.into();
+    let key = hash_id(&el_id);
+    let checked = anim_t > 0.5;
+    let (pos_raw, size_raw, moving) = switch_spring_state(key, checked);
+    let t_color = pos_raw.clamp(0.0, 1.0);
+    let pressed = PRESSED_SWITCH.with(Cell::get) == Some(key);
 
-    div()
-        .id(id)
+    // Track colors: off = surface_container_highest + 2px outline inner border; on = primary + soft glow
+    let track_bg = blend(scheme.surface_container_highest, scheme.primary, t_color);
+    let border_col = blend(scheme.outline, scheme.primary, t_color);
+    let thumb_bg = blend(scheme.outline, scheme.on_primary, t_color);
+    let thumb_size = size_raw.clamp(14.0, 30.0);
+    // Off thumb center x=16px (left:8px for 16px), On thumb center x=40px (left:28px for 24px).
+    // Leave pos_raw unclamped on position so the underdamped spring visibly bounces.
+    let thumb_cx = 16.0 + 24.0 * pos_raw;
+    let thumb_left = (thumb_cx - thumb_size * 0.5).clamp(2.0, 56.0 - 2.0 - thumb_size);
+    let thumb_top = (32.0 - thumb_size) * 0.5;
+    let track_r = r(999.0, round_corners);
+    let hov_bg = state_hover(track_bg, if checked { scheme.on_primary } else { scheme.on_surface });
+    let glow_alpha = (0.38 * t_color).clamp(0.0, 0.42);
+    let primary_glow = scheme.primary;
+
+    let mut track = div()
+        .id(el_id)
         .relative()
-        .w(px(44.0))
-        .h(px(24.0))
+        .flex_shrink_0()
+        .w(px(56.0))
+        .h(px(32.0))
         .rounded(track_r)
         .bg(track_bg)
-        .border_1()
+        .border_2()
         .border_color(border_col)
         .cursor(CursorStyle::PointingHand)
         .hover(move |s| s.bg(hov_bg))
-        .on_click(move |ev, window, cx| on_toggle(ev, window, cx))
+        .on_click(move |ev, window, cx| {
+            on_toggle(ev, window, cx);
+            window.refresh();
+        });
+
+    if glow_alpha > 0.01 {
+        track = track.shadow(vec![BoxShadow {
+            color: with_alpha(primary_glow, glow_alpha),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(10.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]);
+    }
+
+    let thumb_shadow_alpha = if pressed { 0.24 } else { 0.16 };
+
+    track
+        .child(
+            canvas(
+                move |_, window, _| {
+                    if moving {
+                        window.request_animation_frame();
+                    }
+                },
+                move |bounds, (), window, _| {
+                    window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, _| {
+                        if phase == DispatchPhase::Capture
+                            && ev.button == MouseButton::Left
+                            && bounds.contains(&ev.position)
+                        {
+                            PRESSED_SWITCH.with(|p| p.set(Some(key)));
+                            window.refresh();
+                        }
+                    });
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, _| {
+                        if phase == DispatchPhase::Capture
+                            && ev.button == MouseButton::Left
+                            && PRESSED_SWITCH.with(Cell::get) == Some(key)
+                        {
+                            PRESSED_SWITCH.with(|p| p.set(None));
+                            window.refresh();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0()
+            .size_full(),
+        )
         .child(
             div()
                 .absolute()
-                .left(px(thumb_left))
-                .top(px(thumb_top))
+                // Compensate for the outer 2px border on the track (inner content box is 52×28).
+                .left(px(thumb_left - 2.0))
+                .top(px(thumb_top - 2.0))
                 .w(px(thumb_size))
                 .h(px(thumb_size))
                 .rounded(track_r)
                 .bg(thumb_bg)
+                .shadow(vec![BoxShadow {
+                    color: gpui::hsla(0.0, 0.0, 0.0, thumb_shadow_alpha * t_color),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
                 .flex()
                 .items_center()
                 .justify_center()
-                .when(t > 0.5, |d| {
-                    let check_sz = 11.0 * ((t - 0.5) * 2.0).clamp(0.0, 1.0);
+                .when(t_color > 0.55, |d| {
+                    let check_sz = (14.0 * ((t_color - 0.55) / 0.45).clamp(0.0, 1.0)).max(0.0);
                     d.child(
                         svg()
                             .path(Icon::Check.path())
@@ -246,7 +370,233 @@ pub fn hamburger_icon(size_px: f32, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// Crisp Material-style window/workspace icon for the top-left workspace switcher.
+pub fn workspace_window_icon(size_px: f32, color: Hsla) -> AnyElement {
+    let w = size_px;
+    let h = (size_px * 0.84).max(11.0);
+    let top_h = (h * 0.28).max(3.0);
+    div()
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(3.0))
+        .border(px(1.5))
+        .border_color(color)
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .h(px(top_h))
+                .border_b(px(1.2))
+                .border_color(color),
+        )
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .child(
+                    div()
+                        .w(px((w * 0.36).max(4.0)))
+                        .h_full()
+                        .border_r(px(1.2))
+                        .border_color(color),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Zero-layout anchor recorder attached inside a trigger button (`relative().child(...)`).
+pub fn record_anchor_bounds(key: &'static str, store: AnchorBoundsMap) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    store.borrow_mut().insert(key, bounds);
+                },
+                |_, (), _, _| {},
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Zero-layout bounds recorder writing into a single `Cell<Option<Bounds<Pixels>>>`.
+pub fn record_bounds_cell(cell: Rc<Cell<Option<Bounds<Pixels>>>>) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .child(
+            canvas(
+                move |bounds, _, _| {
+                    cell.set(Some(bounds));
+                },
+                |_, (), _, _| {},
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// Converts a GPUI `Bounds<Pixels>` to `(x, y, w, h)` in `f32`.
+pub fn bounds_to_rect(b: Bounds<Pixels>) -> (f32, f32, f32, f32) {
+    (
+        f32::from(b.origin.x),
+        f32::from(b.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    )
+}
+
+/// Converts a window-space `Bounds<Pixels>` into coordinates relative to `parent`.
+pub fn bounds_to_local_rect(b: Bounds<Pixels>, parent: Bounds<Pixels>) -> (f32, f32, f32, f32) {
+    (
+        f32::from(b.origin.x - parent.origin.x),
+        f32::from(b.origin.y - parent.origin.y),
+        f32::from(b.size.width),
+        f32::from(b.size.height),
+    )
+}
+
+/// Chooses whether to place a popover above or below its trigger to avoid viewport clipping.
+pub fn place_popover_y(
+    origin_top: f32,
+    origin_bottom: f32,
+    win_h: f32,
+    target_h: f32,
+) -> (f32, f32) {
+    let gap = 8.0;
+    let pad = 12.0;
+    let space_above = (origin_top - gap - pad).max(0.0);
+    let space_below = (win_h - origin_bottom - gap - pad).max(0.0);
+    let place_below = space_below >= target_h.min(200.0) || space_below >= space_above;
+    let max_h = if place_below {
+        space_below
+    } else {
+        space_above
+    }
+    .max(120.0);
+    let final_h = target_h.min(max_h);
+    let top = if place_below {
+        (origin_bottom + gap).min((win_h - pad - final_h).max(pad))
+    } else {
+        (origin_top - gap - final_h).max(pad)
+    };
+    (top, final_h)
+}
+
+/// Parameters for [`popover_transform_shell`].
+pub struct PopoverTransformSpec {
+    /// Key under which the natural content height is cached in `measured_heights`.
+    pub measure_key: String,
+    /// Measured natural heights cache shared across frames.
+    pub measured_heights: MeasuredHeightsMap,
+    /// Trigger rectangle `(ox, oy, ow, oh)` in the same coordinate space as `target_*`.
+    pub origin: Option<(f32, f32, f32, f32)>,
+    /// Starting surface color (blends into `target_bg` during the transform).
+    pub origin_bg: Hsla,
+    /// Final floating card X coordinate.
+    pub target_x: f32,
+    /// Final floating card Y coordinate.
+    pub target_y: f32,
+    /// Final floating card width.
+    pub target_w: f32,
+    /// Final floating card height (fallback or fixed height).
+    pub target_h: f32,
+    /// Final floating card background color.
+    pub target_bg: Hsla,
+    /// Spring progress from `SpringSpec::MODAL_TRANSFORM` (`1.0 / 680`).
+    pub progress: f32,
+    /// Respects user rounded corners preference (`12px -> 16px` when enabled).
+    pub round_corners: bool,
+    /// Optional subtle outline faded in with `progress`.
+    pub border_color: Option<Hsla>,
+    /// When `true`, keeps `.h(px(target_h))` locked even after settling (for fixed-height modals/menus).
+    pub fixed_h: bool,
+}
+
+/// Popover Container Transform (`1.0/680` critically damped spring, `12px → 16px` corner morph,
+/// surface color morph from trigger button, and delayed content fade `(p - 0.14) / 0.62`).
+pub fn popover_transform_shell(spec: PopoverTransformSpec, content: AnyElement) -> AnyElement {
+    let p = spec.progress.clamp(0.0, 1.0);
+    let (ox, oy, ow, oh) = spec.origin.unwrap_or_else(|| {
+        let fw = (spec.target_w * 0.24).clamp(48.0, 140.0);
+        let fh = (spec.target_h * 0.18).clamp(32.0, 80.0);
+        (
+            spec.target_x + (spec.target_w - fw) * 0.5,
+            spec.target_y + (spec.target_h - fh) * 0.5,
+            fw,
+            fh,
+        )
+    });
+    let lerp = |a: f32, b: f32| a + (b - a) * p;
+    let cur_x = lerp(ox, spec.target_x);
+    let cur_y = lerp(oy, spec.target_y);
+    let cur_w = lerp(ow, spec.target_w).max(24.0);
+    let cur_h = lerp(oh, spec.target_h).max(24.0);
+    let cur_r = r(12.0 + 4.0 * p, spec.round_corners);
+    let shell_alpha = (p * 4.5).clamp(0.0, 1.0);
+    let inner_alpha = ((p - 0.14) / 0.62).clamp(0.0, 1.0);
+    let bg = blend(spec.origin_bg, spec.target_bg, (p * 2.2).clamp(0.0, 1.0));
+
+    let mut shell = div()
+        .absolute()
+        .left(px(cur_x))
+        .top(px(cur_y))
+        .w(px(cur_w))
+        .rounded(cur_r)
+        .bg(bg)
+        .shadow_lg()
+        .opacity(shell_alpha)
+        .overflow_hidden()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+    if let Some(bc) = spec.border_color {
+        shell = shell
+            .border_1()
+            .border_color(with_alpha(bc, (bc.a * p).clamp(0.0, 1.0)));
+    }
+
+    if p < 0.999 || spec.fixed_h {
+        shell = shell.h(px(cur_h));
+    }
+
+    let measured_store = spec.measured_heights;
+    let measure_key = spec.measure_key;
+
+    shell
+        .child(
+            div()
+                .relative()
+                .w(px(spec.target_w))
+                .when(spec.fixed_h, |d| d.h(px(spec.target_h)))
+                .opacity(inner_alpha)
+                .child(content)
+                .child(
+                    div().absolute().inset_0().child(
+                        canvas(
+                            move |bounds, _, _| {
+                                let h = f32::from(bounds.size.height);
+                                if h > 16.0 {
+                                    measured_store
+                                        .borrow_mut()
+                                        .insert(measure_key.clone(), h);
+                                }
+                            },
+                            |_, (), _, _| {},
+                        )
+                        .size_full(),
+                    ),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Direction a clipped drawer slides out from its trigger.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawerDirection {
     /// Slides downward from below a top trigger.
@@ -255,7 +605,8 @@ pub enum DrawerDirection {
     Up,
 }
 
-/// Solid opaque clipped drawer aligned with `下拉菜单.ecproj` (`AlphaInverted` mask + vertical slide, no opacity fade).
+/// Legacy clipped drawer retained for reference (popovers now use `popover_transform_shell`).
+#[allow(dead_code)]
 pub fn drawer_shell(
     progress: f32,
     max_height: f32,
@@ -295,7 +646,8 @@ pub fn drawer_shell(
         .into_any_element()
 }
 
-/// Solid opaque clipped drawer for centered modals, preserving `24px` rounded corners on all 4 edges.
+/// Legacy clipped modal drawer retained for reference (modals now use `popover_transform_shell`).
+#[allow(dead_code)]
 pub fn modal_drawer_shell(
     progress: f32,
     max_height: f32,
