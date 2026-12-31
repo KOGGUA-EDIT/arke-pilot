@@ -18,7 +18,7 @@ jobs:
     name: Arke Pilot (Check + Test)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Check arke-pilot
